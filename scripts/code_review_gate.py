@@ -84,10 +84,12 @@ def fetch_history(repo: str, token: str, base: str, head: str, shas: List[str]) 
     git._git("init", "-q")
     git._git("remote", "add", "origin", f"https://github.com/{repo}.git")
     git._git("config", "extensions.partialClone", "origin")
-    # The token travels in a header, never in the URL, so it is not in the config or in error output.
+    # The token travels in a header, never in the URL. It sits in this throwaway clone's config so that
+    # the lazy blob fetches done by `git diff` authenticate too (private repositories).
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     print(f"::add-mask::{auth}")
-    fetch = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}", "fetch", "-q", "--no-tags", "--filter=blob:none", "origin"]
+    git._git("config", "http.https://github.com/.extraheader", f"AUTHORIZATION: basic {auth}")
+    fetch = ["fetch", "-q", "--no-tags", "--filter=blob:none", "origin"]
     git._git(*fetch, f"+refs/heads/{base}:refs/remotes/origin/base", head)
     for sha in shas:  # a marked commit may be gone after a force push; that one just cannot count
         try:
