@@ -79,6 +79,21 @@ jobs:
       - uses: ansromanov/ci-workflows/code-review@v1
 ```
 
+Optional pin-only rule for bot pull requests that only move a dependency pin and cannot carry a marker.
+Pass both inputs under `with:`; empty (default) keeps the rule off:
+
+```yaml
+      - uses: ansromanov/ci-workflows/code-review@v1
+        with:
+          pin-file-pattern: '^CMakeLists\.txt$'
+          pin-line-pattern: '^\s*GIT_TAG\s+[a-z]+-v[0-9]+\.[0-9]+\.[0-9]+\s*$'
+```
+
+The pull request then passes without a marker when it only modifies files matching `pin-file-pattern`
+and every added or removed line matches `pin-line-pattern`. One other changed line, an added, removed
+or renamed file, a missing patch (large or binary diff) or an invalid pattern leaves the marker rule
+in force.
+
 On `pull_request` the job fails until the marker exists. A comment cannot change the check of the
 pull request's commit, so on `issue_comment` the job re-runs the latest `pull_request` run for the
 head, which then sees the comment. Require the check `code-review` in the branch rules next to

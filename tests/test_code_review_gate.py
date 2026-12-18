@@ -240,5 +240,90 @@ class PickRunTests(unittest.TestCase):
         self.assertIsNone(gate.pick_run([]))
 
 
+
+
+PIN = r"^\s*GIT_TAG\s+(dsp|ui)-v[0-9]+\.[0-9]+\.[0-9]+\s*$"
+PIN_FILES = r"^CMakeLists\.txt$"
+
+
+def file(patch, name="CMakeLists.txt", status="modified"):
+    item = {"filename": name, "status": status}
+    if patch is not None:
+        item["patch"] = patch
+    return item
+
+
+PIN_PATCH = (
+    "@@ -47,7 +47,7 @@ FetchContent_Declare(\n"
+    "     GIT_REPOSITORY https://example.test/shared.git\n"
+    "-    GIT_TAG dsp-v0.8.1\n"
+    "+    GIT_TAG dsp-v0.8.2\n"
+    "     GIT_SHALLOW TRUE\n"
+)
+
+
+class PinOnlyTests(unittest.TestCase):
+    def test_a_pure_pin_change_passes(self):
+        self.assertTrue(gate.pin_only([file(PIN_PATCH)], PIN, PIN_FILES))
+
+    def test_two_pins_in_one_file_pass(self):
+        patch = PIN_PATCH + "@@ -60 +60 @@\n-  GIT_TAG ui-v0.8.0\n+  GIT_TAG ui-v0.9.0\n"
+        self.assertTrue(gate.pin_only([file(patch)], PIN, PIN_FILES))
+
+    def test_one_other_added_line_fails(self):
+        self.assertFalse(gate.pin_only([file(PIN_PATCH + "+    add_definitions(-DX)\n")], PIN, PIN_FILES))
+
+    def test_one_other_removed_line_fails(self):
+        self.assertFalse(gate.pin_only([file(PIN_PATCH + "-    add_definitions(-DX)\n")], PIN, PIN_FILES))
+
+    def test_a_non_cwa_tag_fails(self):
+        patch = "@@ -1 +1 @@\n-    GIT_TAG 8.0.8\n+    GIT_TAG 8.0.9\n"
+        self.assertFalse(gate.pin_only([file(patch)], PIN, PIN_FILES))
+
+    def test_a_pin_line_in_another_file_fails(self):
+        self.assertFalse(gate.pin_only([file(PIN_PATCH, name="src/main.cpp")], PIN, PIN_FILES))
+
+    def test_a_second_file_fails_even_when_the_first_is_a_pin(self):
+        self.assertFalse(gate.pin_only([file(PIN_PATCH), file("@@ -1 +1 @@\n-a\n+b\n", name="x.md")], PIN, PIN_FILES))
+
+    def test_added_removed_renamed_files_fail(self):
+        for status in ("added", "removed", "renamed"):
+            with self.subTest(status=status):
+                self.assertFalse(gate.pin_only([file(PIN_PATCH, status=status)], PIN, PIN_FILES))
+
+    def test_a_missing_patch_fails_closed(self):
+        self.assertFalse(gate.pin_only([file(None)], PIN, PIN_FILES))
+
+    def test_an_empty_diff_fails(self):
+        self.assertFalse(gate.pin_only([], PIN, PIN_FILES))
+        self.assertFalse(gate.pin_only([file("")], PIN, PIN_FILES))
+
+    def test_without_a_pattern_it_is_off(self):
+        self.assertFalse(gate.pin_only([file(PIN_PATCH)], "", PIN_FILES))
+        self.assertFalse(gate.pin_only([file(PIN_PATCH)], PIN, ""))
+
+    def test_a_bad_pattern_fails_closed(self):
+        self.assertFalse(gate.pin_only([file(PIN_PATCH)], "(", PIN_FILES))
+
+
+class DecidePinTests(unittest.TestCase):
+    def test_a_pin_only_pull_request_passes_without_a_marker(self):
+        ok, reason = gate.decide(pr(), [], TRUSTED, files=[file(PIN_PATCH)], pin=(PIN, PIN_FILES))
+        self.assertTrue(ok, reason)
+        self.assertIn("pin", reason)
+
+    def test_a_pin_plus_another_line_fails_without_a_marker(self):
+        ok, _ = gate.decide(pr(), [], TRUSTED, files=[file(PIN_PATCH + "+x\n")], pin=(PIN, PIN_FILES))
+        self.assertFalse(ok)
+
+    def test_a_pin_plus_another_line_passes_with_a_marker(self):
+        ok, _ = gate.decide(pr(), [marker()], TRUSTED, files=[file(PIN_PATCH + "+x\n")], pin=(PIN, PIN_FILES))
+        self.assertTrue(ok)
+
+    def test_pin_is_off_when_not_configured(self):
+        ok, _ = gate.decide(pr(), [], TRUSTED, files=[file(PIN_PATCH)])
+        self.assertFalse(ok)
+
+
 if __name__ == "__main__":
     unittest.main()
