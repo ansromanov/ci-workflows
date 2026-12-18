@@ -78,6 +78,134 @@ class DecideTests(unittest.TestCase):
         self.assertIn("Dependabot", reason)
 
 
+class FakeGit:
+    """Stands in for GitRepo: `ancestry` is a set of (ancestor, descendant); `ids` maps commit -> change id."""
+
+    def __init__(self, ancestry=(), ids=None, broken=False):
+        self.ancestry, self.ids, self.broken = set(ancestry), ids or {}, broken
+
+    def is_ancestor(self, ancestor, descendant):
+        if self.broken:
+            raise gate.GitError("no history")
+        return (ancestor, descendant) in self.ancestry
+
+    def change_id(self, commit):
+        if self.broken:
+            raise gate.GitError("no history")
+        return self.ids.get(commit)
+
+
+class BaseMergeTests(unittest.TestCase):
+    def decide(self, git, comments=None, **kw):
+        return gate.decide(pr(**kw), comments if comments is not None else [marker(sha=OLD)], TRUSTED, git)
+
+    def test_a_marker_for_an_ancestor_with_the_same_change_passes(self):
+        git = FakeGit({(OLD, HEAD)}, {OLD: "p1", HEAD: "p1"})
+        ok, reason = self.decide(git)
+        self.assertTrue(ok, reason)
+        self.assertIn(OLD[:12], reason)
+
+    def test_a_changed_diff_fails(self):
+        git = FakeGit({(OLD, HEAD)}, {OLD: "p1", HEAD: "p2"})
+        self.assertFalse(self.decide(git)[0])
+
+    def test_a_marker_for_a_commit_that_is_not_an_ancestor_fails(self):
+        git = FakeGit(set(), {OLD: "p1", HEAD: "p1"})
+        self.assertFalse(self.decide(git)[0])
+
+    def test_a_missing_change_id_fails(self):
+        git = FakeGit({(OLD, HEAD)}, {})
+        self.assertFalse(self.decide(git)[0])
+
+    def test_an_untrusted_marker_does_not_count_even_with_the_same_change(self):
+        git = FakeGit({(OLD, HEAD)}, {OLD: "p1", HEAD: "p1"})
+        self.assertFalse(self.decide(git, [marker(sha=OLD, association="NONE")])[0])
+
+    def test_unreadable_history_fails_closed(self):
+        self.assertFalse(self.decide(FakeGit(broken=True))[0])
+
+    def test_without_git_the_strict_rule_applies(self):
+        self.assertFalse(gate.decide(pr(), [marker(sha=OLD)], TRUSTED)[0])
+
+    def test_the_second_marker_can_be_the_one_that_matches(self):
+        other = "1" * 40
+        git = FakeGit({(OLD, HEAD)}, {OLD: "p1", HEAD: "p1", other: "p9"})
+        self.assertTrue(self.decide(git, [marker(sha=other), marker(sha=OLD)])[0])
+
+    def test_marker_shas_come_only_from_trusted_marker_comments(self):
+        body = "quoted <!-- code-review: done --> head " + OLD
+        comments = [marker(sha=OLD), marker(sha="2" * 40, association="NONE"), {"author_association": "OWNER", "body": body}]
+        self.assertEqual(gate.marked_shas(comments, TRUSTED), [OLD])
+
+
+class RealGitTests(unittest.TestCase):
+    """The git side against a real repository: main is merged into a feature branch."""
+
+    def setUp(self):
+        import subprocess
+        import tempfile
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.sh = lambda *a: subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *a],
+            cwd=self.dir, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.sh("init", "-q", "-b", "main")
+        self.write("a.txt", "one\ntwo\nthree\n")
+        self.sh("add", "-A")
+        self.sh("commit", "-q", "-m", "base")
+        self.sh("checkout", "-q", "-b", "feat")
+        self.write("b.txt", "feature\n")
+        self.sh("add", "-A")
+        self.sh("commit", "-q", "-m", "feature")
+        self.reviewed = self.sh("rev-parse", "HEAD")
+        self.sh("checkout", "-q", "main")
+        self.write("a.txt", "one\ntwo\nthree\nfour\n")
+        self.sh("commit", "-q", "-am", "main moves")
+        self.sh("checkout", "-q", "feat")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name, text):
+        with open(f"{self.dir}/{name}", "w") as handle:
+            handle.write(text)
+
+    def repo(self):
+        return gate.GitRepo(self.dir, "main")
+
+    def test_merging_the_base_keeps_the_change(self):
+        self.sh("merge", "-q", "--no-edit", "main")
+        head = self.sh("rev-parse", "HEAD")
+        git = self.repo()
+        self.assertTrue(git.is_ancestor(self.reviewed, head))
+        self.assertEqual(git.change_id(self.reviewed), git.change_id(head))
+        self.assertTrue(gate.decide(pr(head={"sha": head, "ref": "f"}), [marker(sha=self.reviewed)], TRUSTED, git)[0])
+
+    def test_a_further_edit_changes_the_change(self):
+        self.sh("merge", "-q", "--no-edit", "main")
+        self.write("b.txt", "feature\nmore\n")
+        self.sh("commit", "-q", "-am", "edit")
+        head = self.sh("rev-parse", "HEAD")
+        git = self.repo()
+        self.assertNotEqual(git.change_id(self.reviewed), git.change_id(head))
+        self.assertFalse(gate.decide(pr(head={"sha": head, "ref": "f"}), [marker(sha=self.reviewed)], TRUSTED, git)[0])
+
+    def test_an_edit_made_inside_the_merge_changes_the_change(self):
+        self.sh("merge", "-q", "--no-edit", "--no-commit", "main")
+        self.write("b.txt", "feature\nsneaked in during the merge\n")
+        self.sh("add", "-A")
+        self.sh("commit", "-q", "-m", "merge main")
+        head = self.sh("rev-parse", "HEAD")
+        git = self.repo()
+        self.assertNotEqual(git.change_id(self.reviewed), git.change_id(head))
+
+    def test_a_commit_that_is_not_in_the_history_is_an_error(self):
+        with self.assertRaises(gate.GitError):
+            self.repo().change_id("f" * 40)
+
+
 class ShouldRerunTests(unittest.TestCase):
     def comment_event(self, body="<!-- code-review: done --> head x", association="OWNER", is_pr=True):
         issue = {"number": 7}
