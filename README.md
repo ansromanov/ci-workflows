@@ -89,8 +89,8 @@ Pass both inputs under `with:`; empty (default) keeps the rule off:
           pin-line-pattern: '^\s*GIT_TAG\s+[a-z]+-v[0-9]+\.[0-9]+\.[0-9]+\s*$'
 ```
 
-The pull request then passes without a marker when it only modifies files matching `pin-file-pattern`
-and every added or removed line matches `pin-line-pattern`. One other changed line, an added, removed
+The pull request then passes without a marker when a trusted author (`trusted-associations`) opened it, it only modifies files matching `pin-file-pattern`
+and every added or removed line matches `pin-line-pattern` (as many added as removed). One other changed line, an added, removed
 or renamed file, a missing patch (large or binary diff) or an invalid pattern leaves the marker rule
 in force.
 

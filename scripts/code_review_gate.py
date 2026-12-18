@@ -138,7 +138,7 @@ def pin_only(files: List[Item], line_pattern: str, file_pattern: str) -> bool:
         line_re, file_re = re.compile(line_pattern), re.compile(file_pattern)
     except re.error:
         return False
-    changed = 0
+    added = removed = 0
     for item in files:
         patch = item.get("patch")
         if item.get("status") != "modified" or not patch or not file_re.search(item.get("filename") or ""):
@@ -148,8 +148,8 @@ def pin_only(files: List[Item], line_pattern: str, file_pattern: str) -> bool:
                 continue  # hunk header, context, "\ No newline at end of file"
             if not line_re.search(line[1:]):
                 return False
-            changed += 1
-    return changed > 0
+            added, removed = added + (line[0] == "+"), removed + (line[0] == "-")
+    return added > 0 and added == removed  # a version bump swaps lines; a pure add or delete is a structural edit
 
 
 def decide(
@@ -164,7 +164,7 @@ def decide(
 
     `git` (optional) lets a marker for an older commit count when only the base branch was merged in.
     `files` (the pull request's files) and `pin` (line pattern, file pattern) let a pull request that
-    changes nothing but dependency pins pass without a marker.
+    changes nothing but dependency pins pass without a marker, when a trusted author opened it.
     """
     exempt = exempt_reason(pr)
     if exempt:
@@ -173,7 +173,8 @@ def decide(
     for comment in comments:
         if comment.get("author_association") in trusted and names_head(comment.get("body") or "", sha):
             return True, f"a review marker names the current head {sha[:12]}"
-    if pin and files is not None and pin_only(files, pin[0], pin[1]):
+    complete = files is not None and pr.get("changed_files") in (None, len(files))  # the API serves 3000 files at most
+    if pin and complete and pr.get("author_association") in trusted and pin_only(files, pin[0], pin[1]):
         return True, "every changed line is a dependency pin (pin-only pull request)"
     if git is not None:
         for old in marked_shas(comments, trusted):

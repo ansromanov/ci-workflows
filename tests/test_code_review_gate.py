@@ -19,6 +19,7 @@ def pr(**changes):
         "number": 7,
         "title": "fix: something",
         "user": {"login": "owner"},
+        "author_association": "OWNER",
         "head": {"sha": HEAD, "ref": "fix/something"},
     }
     base.update(changes)
@@ -241,7 +242,6 @@ class PickRunTests(unittest.TestCase):
 
 
 
-
 PIN = r"^\s*GIT_TAG\s+(dsp|ui)-v[0-9]+\.[0-9]+\.[0-9]+\s*$"
 PIN_FILES = r"^CMakeLists\.txt$"
 
@@ -294,6 +294,10 @@ class PinOnlyTests(unittest.TestCase):
     def test_a_missing_patch_fails_closed(self):
         self.assertFalse(gate.pin_only([file(None)], PIN, PIN_FILES))
 
+    def test_a_pin_that_is_only_added_or_only_removed_fails(self):
+        self.assertFalse(gate.pin_only([file("@@ -1 +1,2 @@\n+  GIT_TAG dsp-v1.0.0\n")], PIN, PIN_FILES))
+        self.assertFalse(gate.pin_only([file("@@ -1,2 +1 @@\n-  GIT_TAG dsp-v1.0.0\n")], PIN, PIN_FILES))
+
     def test_an_empty_diff_fails(self):
         self.assertFalse(gate.pin_only([], PIN, PIN_FILES))
         self.assertFalse(gate.pin_only([file("")], PIN, PIN_FILES))
@@ -319,6 +323,20 @@ class DecidePinTests(unittest.TestCase):
     def test_a_pin_plus_another_line_passes_with_a_marker(self):
         ok, _ = gate.decide(pr(), [marker()], TRUSTED, files=[file(PIN_PATCH + "+x\n")], pin=(PIN, PIN_FILES))
         self.assertTrue(ok)
+
+    def test_an_untrusted_author_cannot_use_the_pin_rule(self):
+        for assoc in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"):
+            with self.subTest(assoc=assoc):
+                ok, _ = gate.decide(pr(author_association=assoc), [], TRUSTED, files=[file(PIN_PATCH)], pin=(PIN, PIN_FILES))
+                self.assertFalse(ok)
+
+    def test_a_trusted_author_can(self):
+        ok, _ = gate.decide(pr(author_association="MEMBER"), [], TRUSTED, files=[file(PIN_PATCH)], pin=(PIN, PIN_FILES))
+        self.assertTrue(ok)
+
+    def test_an_incomplete_file_list_fails_closed(self):
+        ok, _ = gate.decide(pr(changed_files=3001), [], TRUSTED, files=[file(PIN_PATCH)], pin=(PIN, PIN_FILES))
+        self.assertFalse(ok)
 
     def test_pin_is_off_when_not_configured(self):
         ok, _ = gate.decide(pr(), [], TRUSTED, files=[file(PIN_PATCH)])
