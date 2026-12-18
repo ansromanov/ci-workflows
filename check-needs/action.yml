@@ -5,7 +5,7 @@ description: >-
   that job's check name stable.
 inputs:
   needs:
-    description: The JSON of the needs context, `${{ toJSON(needs) }}`.
+    description: The JSON of the needs context (toJSON of needs).
     required: true
   allow-skipped:
     description: Comma list of jobs that may be skipped on events other than a pull request.
