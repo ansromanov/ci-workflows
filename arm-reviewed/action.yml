@@ -1,0 +1,34 @@
+name: arm-reviewed
+description: >-
+  List the open pull requests whose review is done (the owner's `<!-- code-review: done -->` marker
+  names the current head SHA) and have no auto-merge request yet, as `NUMBER SHA` lines.
+inputs:
+  github-token:
+    description: Token with read access to pull requests and comments.
+    required: false
+    default: ${{ github.token }}
+  trusted-associations:
+    description: Comma list of author_association values whose marker counts.
+    required: false
+    default: OWNER
+outputs:
+  selected:
+    description: One `NUMBER SHA` line per pull request to arm.
+    value: ${{ steps.select.outputs.selected }}
+runs:
+  using: composite
+  steps:
+    - id: select
+      shell: bash
+      run: |
+        selected=$(python3 "$ACTION_PATH/../scripts/arm_reviewed.py") || exit 1
+        {
+          echo "selected<<ARM_REVIEWED_EOF"
+          echo "$selected"
+          echo "ARM_REVIEWED_EOF"
+        } >> "$GITHUB_OUTPUT"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        TRUSTED_ASSOCIATIONS: ${{ inputs.trusted-associations }}
