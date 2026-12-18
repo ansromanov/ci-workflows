@@ -4,7 +4,9 @@
 The author reviews a pull request (`/code-review`), fixes the findings, then comments
 `<!-- code-review: done --> head <full SHA>: ...`. The gate passes when such a comment, written by a
 trusted author, names the current head SHA. A new push moves the head, so the old marker no longer
-counts and the gate fails again. Dependabot and release pull requests pass automatically.
+counts and the gate fails again. One exception: a marker for an older commit M still counts when M is
+an ancestor of the head and the pull request's own diff (merge-base with the base branch to the
+commit) is unchanged, so merging the base branch into the pull request keeps the gate green. Dependabot and release pull requests pass automatically.
 
 Two events run it (see code-review/action.yml):
 - `pull_request`: evaluate the pull request; exit 1 when it is not reviewed (the check goes red).
@@ -18,10 +20,13 @@ TRUSTED_ASSOCIATIONS (comma list, default OWNER,MEMBER,COLLABORATOR).
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -44,8 +49,82 @@ def exempt_reason(pr: Item) -> Optional[str]:
     return None
 
 
-def decide(pr: Item, comments: List[Item], trusted: Tuple[str, ...] = DEFAULT_TRUSTED) -> Tuple[bool, str]:
-    """(passes or not, reason) for one pull request and its issue comments."""
+class GitError(Exception):
+    """The history needed to compare two commits is not available."""
+
+
+class GitRepo:
+    """Read-only questions about a local clone; `base` is the ref of the pull request's base branch."""
+
+    def __init__(self, path: str, base: str) -> None:
+        self.path, self.base = path, base
+
+    def _git(self, *args: str, ok: Tuple[int, ...] = (0,), stdin: Optional[str] = None) -> Tuple[int, str]:
+        done = subprocess.run(
+            ["git", *args], cwd=self.path, input=stdin, capture_output=True, text=True, check=False
+        )
+        if done.returncode not in ok:
+            raise GitError(f"git {args[0]} failed ({done.returncode}): {done.stderr.strip()[:200]}")
+        return done.returncode, done.stdout
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        return self._git("merge-base", "--is-ancestor", ancestor, descendant, ok=(0, 1))[0] == 0
+
+    def change_id(self, commit: str) -> str:
+        """Stable patch id of the pull request's own change as of `commit` ("" for an empty change)."""
+        fork = self._git("merge-base", self.base, commit)[1].strip()
+        diff = self._git("diff", "--no-ext-diff", fork, commit)[1]
+        return self._git("patch-id", "--stable", stdin=diff)[1].split(" ")[0].strip()
+
+
+def fetch_history(repo: str, token: str, base: str, head: str, shas: List[str]) -> GitRepo:
+    """Clone of commits and trees (blobs on demand) of the base branch and the given commits."""
+    path = tempfile.mkdtemp(prefix="code-review-")
+    git = GitRepo(path, "refs/remotes/origin/base")
+    git._git("init", "-q")
+    git._git("remote", "add", "origin", f"https://github.com/{repo}.git")
+    git._git("config", "extensions.partialClone", "origin")
+    # The token travels in a header, never in the URL, so it is not in the config or in error output.
+    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    print(f"::add-mask::{auth}")
+    fetch = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}", "fetch", "-q", "--no-tags", "--filter=blob:none", "origin"]
+    git._git(*fetch, f"+refs/heads/{base}:refs/remotes/origin/base", head)
+    for sha in shas:  # a marked commit may be gone after a force push; that one just cannot count
+        try:
+            git._git(*fetch, sha)
+        except GitError as error:
+            print(f"::warning::cannot fetch {sha[:12]}: {error}")
+    return git
+
+
+def marked_shas(comments: List[Item], trusted: Tuple[str, ...] = DEFAULT_TRUSTED) -> List[str]:
+    """Full SHAs named by trusted comments that open with the marker, newest comment first."""
+    found: List[str] = []
+    for comment in reversed(comments):
+        body = comment.get("body") or ""
+        if comment.get("author_association") not in trusted or not body.lstrip().startswith(MARKER):
+            continue
+        for sha in re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", body.lower()):
+            if sha not in found:
+                found.append(sha)
+    return found
+
+
+def unchanged_since(git: Any, reviewed: str, head: str) -> bool:
+    """True when `reviewed` is an ancestor of `head` and the pull request's own diff is the same."""
+    if not git.is_ancestor(reviewed, head):
+        return False
+    before = git.change_id(reviewed)
+    return before is not None and before == git.change_id(head)
+
+
+def decide(
+    pr: Item, comments: List[Item], trusted: Tuple[str, ...] = DEFAULT_TRUSTED, git: Any = None
+) -> Tuple[bool, str]:
+    """(passes or not, reason) for one pull request and its issue comments.
+
+    `git` (optional) lets a marker for an older commit count when only the base branch was merged in.
+    """
     exempt = exempt_reason(pr)
     if exempt:
         return True, exempt
@@ -53,6 +132,15 @@ def decide(pr: Item, comments: List[Item], trusted: Tuple[str, ...] = DEFAULT_TR
     for comment in comments:
         if comment.get("author_association") in trusted and names_head(comment.get("body") or "", sha):
             return True, f"a review marker names the current head {sha[:12]}"
+    if git is not None:
+        for old in marked_shas(comments, trusted):
+            if old == sha:
+                continue
+            try:
+                if unchanged_since(git, old, sha):
+                    return True, f"a review marker names {old[:12]}, an ancestor with the same change as the head {sha[:12]}"
+            except GitError as error:
+                print(f"::warning::cannot compare {old[:12]} with {sha[:12]}: {error}")
     return False, (
         f"no `{MARKER}` comment names the current head {sha[:12]}: review it (/code-review), "
         "fix the findings, then comment the marker with the full head SHA"
@@ -100,6 +188,16 @@ def evaluate(event: Item, repo: str, token: str, trusted: Tuple[str, ...]) -> in
         return 0
     comments = fetch_all(f"https://api.github.com/repos/{repo}/issues/{pr.get('number')}/comments", token)
     ok, reason = decide(pr, comments, trusted)
+    candidates = [s for s in marked_shas(comments, trusted) if s != (pr.get("head") or {}).get("sha")]
+    if not ok and candidates:
+        base = (pr.get("base") or {}).get("ref") or "main"
+        head = (pr.get("head") or {}).get("sha") or ""
+        try:
+            git = fetch_history(repo, token, base, head, candidates[:5])
+        except (GitError, OSError) as error:
+            print(f"::warning::cannot fetch history to compare older markers: {error}")
+        else:
+            ok, reason = decide(pr, comments, trusted, git)
     print(reason)
     if not ok:
         print(f"::error title=code-review::{reason}")

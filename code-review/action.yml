@@ -1,7 +1,7 @@
 name: code-review
 description: >-
   Merge gate: green only when a trusted `<!-- code-review: done -->` comment names the pull
-  request's current head SHA. Run it as the single step of a job named `code-review` on
+  request's current head SHA, or an ancestor of it with the same pull request diff (the base branch merged in). Run it as the single step of a job named `code-review` on
   `pull_request` and `issue_comment` events (see README); a new push resets it, Dependabot and
   release pull requests pass automatically.
 inputs:

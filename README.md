@@ -45,7 +45,14 @@ The author reviews the pull request (`/code-review`), fixes the findings, and co
 
 The gate is green when such a comment, which must open with the marker, written by a trusted author
 (`author_association` in `trusted-associations`, default `OWNER,MEMBER,COLLABORATOR`), names the
-pull request's current head SHA. A new push moves the head and resets the gate. Dependabot pull
+pull request's current head SHA. A new push moves the head and resets the gate, with one exception:
+a marker for an older commit M still counts when M is an ancestor of the head and the pull
+request's own diff (merge-base with the base branch to the commit, compared by `git patch-id
+--stable`) is unchanged. Merging the base branch into the pull request, by "Update branch" or by a
+bot, therefore keeps the gate green; a merge that changes the pull request's content (a conflict
+resolved differently, an edit inside the merge) resets it. The gate fetches the history it needs
+itself (commits and trees of the base branch and the two commits), so the caller's checkout depth
+does not matter. Dependabot pull
 requests and release pull requests (`chore(release)` title or `release/next` branch) pass
 automatically.
 
