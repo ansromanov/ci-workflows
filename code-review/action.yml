@@ -16,11 +16,11 @@ inputs:
   pin-line-pattern:
     description: >-
       Optional regex (re.search, anchor it) for a dependency-pin line. With pin-file-pattern, a pull
-      request whose every changed line matches it passes without a marker. Empty: rule off.
+      request whose every changed line matches it passes without a marker. Empty means rule off.
     required: false
     default: ""
   pin-file-pattern:
-    description: Optional regex for the file names the pin-only rule applies to. Empty: rule off.
+    description: Optional regex for the file names the pin-only rule applies to. Empty means rule off.
     required: false
     default: ""
 runs:
