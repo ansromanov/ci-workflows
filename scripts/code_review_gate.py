@@ -14,8 +14,12 @@ Two events run it (see code-review/action.yml):
   commit, so re-run the latest `pull_request` run of this workflow for that head; it then sees the
   comment. Anything else is ignored.
 
+Optional pin-only rule: when PIN_LINE_PATTERN and PIN_FILE_PATTERN are both set, a pull request passes
+without a marker if it only modifies files matching PIN_FILE_PATTERN and every added or removed line
+matches PIN_LINE_PATTERN (a dependency pin). Anything else in the diff leaves the marker rule in force.
+
 Environment: GH_TOKEN, REPO (owner/name), EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_WORKFLOW_REF,
-TRUSTED_ASSOCIATIONS (comma list, default OWNER,MEMBER,COLLABORATOR).
+TRUSTED_ASSOCIATIONS (comma list, default OWNER,MEMBER,COLLABORATOR), PIN_LINE_PATTERN, PIN_FILE_PATTERN.
 """
 
 from __future__ import annotations
@@ -120,12 +124,47 @@ def unchanged_since(git: Any, reviewed: str, head: str) -> bool:
     return before is not None and before == git.change_id(head)
 
 
+def pin_only(files: List[Item], line_pattern: str, file_pattern: str) -> bool:
+    """True when every changed line of the diff is a dependency pin: fail closed on anything else.
+
+    Each file must be a modified one whose name matches `file_pattern` and whose patch is present; each
+    added or removed line must match `line_pattern` (re.search, so anchor it). An empty pattern, a bad
+    pattern, an empty diff, an added, removed or renamed file, or a missing patch (too large, binary)
+    all give False.
+    """
+    if not (line_pattern and file_pattern and files):
+        return False
+    try:
+        line_re, file_re = re.compile(line_pattern), re.compile(file_pattern)
+    except re.error:
+        return False
+    added = removed = 0
+    for item in files:
+        patch = item.get("patch")
+        if item.get("status") != "modified" or not patch or not file_re.search(item.get("filename") or ""):
+            return False
+        for line in patch.split("\n"):
+            if line[:1] not in ("+", "-"):
+                continue  # hunk header, context, "\ No newline at end of file"
+            if not line_re.search(line[1:]):
+                return False
+            added, removed = added + (line[0] == "+"), removed + (line[0] == "-")
+    return added > 0 and added == removed  # a version bump swaps lines; a pure add or delete is a structural edit
+
+
 def decide(
-    pr: Item, comments: List[Item], trusted: Tuple[str, ...] = DEFAULT_TRUSTED, git: Any = None
+    pr: Item,
+    comments: List[Item],
+    trusted: Tuple[str, ...] = DEFAULT_TRUSTED,
+    git: Any = None,
+    files: Optional[List[Item]] = None,
+    pin: Optional[Tuple[str, str]] = None,
 ) -> Tuple[bool, str]:
     """(passes or not, reason) for one pull request and its issue comments.
 
     `git` (optional) lets a marker for an older commit count when only the base branch was merged in.
+    `files` (the pull request's files) and `pin` (line pattern, file pattern) let a pull request that
+    changes nothing but dependency pins pass without a marker, when a trusted author opened it.
     """
     exempt = exempt_reason(pr)
     if exempt:
@@ -134,6 +173,9 @@ def decide(
     for comment in comments:
         if comment.get("author_association") in trusted and names_head(comment.get("body") or "", sha):
             return True, f"a review marker names the current head {sha[:12]}"
+    complete = files is not None and pr.get("changed_files") in (None, len(files))  # the API serves 3000 files at most
+    if pin and complete and pr.get("author_association") in trusted and pin_only(files, pin[0], pin[1]):
+        return True, "every changed line is a dependency pin (pin-only pull request)"
     if git is not None:
         for old in marked_shas(comments, trusted):
             if old == sha:
@@ -189,7 +231,16 @@ def evaluate(event: Item, repo: str, token: str, trusted: Tuple[str, ...]) -> in
         print(exempt_reason(pr))
         return 0
     comments = fetch_all(f"https://api.github.com/repos/{repo}/issues/{pr.get('number')}/comments", token)
+    pin = (os.environ.get("PIN_LINE_PATTERN", ""), os.environ.get("PIN_FILE_PATTERN", ""))
+    pin = pin if all(pin) else None
     ok, reason = decide(pr, comments, trusted)
+    if not ok and pin:
+        try:
+            files = fetch_all(f"https://api.github.com/repos/{repo}/pulls/{pr.get('number')}/files", token)
+        except (OSError, ValueError) as error:
+            print(f"::warning::cannot read the pull request files for the pin-only rule: {error}")
+        else:
+            ok, reason = decide(pr, comments, trusted, files=files, pin=pin)
     candidates = [s for s in marked_shas(comments, trusted) if s != (pr.get("head") or {}).get("sha")]
     if not ok and candidates:
         base = (pr.get("base") or {}).get("ref") or "main"
