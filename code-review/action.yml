@@ -1,0 +1,27 @@
+name: code-review
+description: >-
+  Merge gate: green only when a trusted `<!-- code-review: done -->` comment names the pull
+  request's current head SHA. Run it as the single step of a job named `code-review` on
+  `pull_request` and `issue_comment` events (see README); a new push resets it, Dependabot and
+  release pull requests pass automatically.
+inputs:
+  github-token:
+    description: Token that reads pull requests and comments and may re-run workflow runs (actions - write).
+    required: false
+    default: ${{ github.token }}
+  trusted-associations:
+    description: Comma list of author_association values whose marker comment counts.
+    required: false
+    default: OWNER,MEMBER,COLLABORATOR
+runs:
+  using: composite
+  steps:
+    - name: Review marker names the head commit
+      shell: bash
+      run: python3 "$ACTION_PATH/../scripts/code_review_gate.py"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        EVENT_NAME: ${{ github.event_name }}
+        TRUSTED_ASSOCIATIONS: ${{ inputs.trusted-associations }}

@@ -1,0 +1,121 @@
+name: Dependabot auto-merge
+
+# Reusable workflow. A repository calls it from a thin workflow that owns the triggers (see README):
+#
+#   on: pull_request / push to main / workflow_run of CI (completed) / issue_comment (created,
+#       edited) / schedule (a safety net) / workflow_dispatch
+#
+# `automerge` turns on auto-merge for Dependabot's pull requests: GitHub merges them once the
+# required checks pass. An update that breaks the build stays open for a person.
+#
+# GitHub can switch auto-merge off by itself at the moment it tries to merge (seen when other pull
+# requests landed on main just before), and nothing turns it on again. So `rearm` also runs on
+# events (a push to main is what switches it off, the end of a CI run, the owner's review marker
+# comment) and by hand: it finds the open Dependabot pull requests without an auto-merge request
+# and arms them again.
+#
+# `rearm` also arms other pull requests whose review is done: the owner's comment
+# `<!-- code-review: done -->` names the current head SHA (ci-workflows/arm-reviewed picks them;
+# never drafts, forks or `chore(release)` pull requests). Those are armed with RELEASE_TOKEN (one
+# that can merge now is merged at once, if github.token sees it mergeable), so the merge is the
+# owner's and the push workflows on main run; without that secret the step does nothing. It runs
+# only from main, never with pull request code.
+on:
+  workflow_call:
+    inputs:
+      trusted-associations:
+        description: Comma list of author_association values whose review marker arms a pull request.
+        type: string
+        required: false
+        default: OWNER
+    secrets:
+      RELEASE_TOKEN:
+        description: Token of the owner; auto-merge armed with it lets the push workflows on main run.
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable auto-merge
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}
+
+  rearm:
+    # Every comment on every issue fires issue_comment: only the review marker on a pull request counts.
+    # A cancelled CI run (a newer push replaced it) says nothing new.
+    if: >-
+      github.event_name != 'pull_request'
+      && (github.event_name != 'issue_comment'
+          || (github.event.issue.pull_request && contains(github.event.comment.body, 'code-review: done')))
+      && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'cancelled')
+    runs-on: ubuntu-latest
+    # One rearm at a time; a later event waits instead of racing the merge.
+    concurrency:
+      group: dependabot-rearm
+      cancel-in-progress: false
+    steps:
+      - name: Re-enable auto-merge on open Dependabot pull requests
+        run: |
+          failed=0
+          for pr in $(gh pr list --repo "$GITHUB_REPOSITORY" --author app/dependabot --state open \
+              --json number,autoMergeRequest --jq '.[] | select(.autoMergeRequest == null) | .number'); do
+            echo "Arming auto-merge on #$pr"
+            gh pr merge --repo "$GITHUB_REPOSITORY" --auto --squash "$pr" || { echo "::error::could not arm #$pr"; failed=1; }
+          done
+          exit "$failed"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Select reviewed pull requests (the review marker names the current head)
+        id: reviewed
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        uses: ansromanov/ci-workflows/arm-reviewed@v1
+        with:
+          trusted-associations: ${{ inputs.trusted-associations }}
+
+      - name: Arm reviewed pull requests
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        run: |
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "::warning::RELEASE_TOKEN is not set; reviewed pull requests are not armed"
+            exit 0
+          fi
+          # arm NUMBER SHA: auto-merge as the owner. GitHub refuses that for a pull request
+          # that can merge now ("clean status"); merge it directly then, but only if it is
+          # mergeable at SHA for github.token, which cannot bypass the branch rules.
+          arm() {
+            GH_TOKEN="$RELEASE_TOKEN" gh pr merge --repo "$GITHUB_REPOSITORY" --auto --squash \
+                --match-head-commit "$2" "$1" && return 0
+            state=$(gh pr view --repo "$GITHUB_REPOSITORY" "$1" --json mergeStateStatus,headRefOid \
+                --jq '.mergeStateStatus + " " + .headRefOid') || return 1
+            # UNSTABLE: required checks pass, another one does not; auto-merge merges that too.
+            case "$state" in
+              "CLEAN $2" | "UNSTABLE $2" | "HAS_HOOKS $2") ;;
+              "UNKNOWN $2") echo "#$1: GitHub is still computing its state; the next run retries"; return 0 ;;
+              *) echo "#$1 cannot merge now ($state)"; return 1 ;;
+            esac
+            echo "#$1 can merge now ($state); merging it"
+            # The REST endpoint, not `gh pr merge`: gh refuses client-side when its own view
+            # through RELEASE_TOKEN is not clean. `sha` makes GitHub refuse a moved head.
+            GH_TOKEN="$RELEASE_TOKEN" gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$1/merge" \
+                -f merge_method=squash -f sha="$2" --jq .message
+          }
+          failed=0
+          while read -r pr sha; do
+            [ -n "$pr" ] || continue
+            echo "Arming auto-merge on #$pr at $sha"
+            arm "$pr" "$sha" || { echo "::error::could not arm #$pr"; failed=1; }
+          done <<< "$SELECTED"
+          exit "$failed"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          SELECTED: ${{ steps.reviewed.outputs.selected }}

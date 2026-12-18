@@ -1,0 +1,26 @@
+name: code-review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: write
+
+jobs:
+  code-review:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event.issue.pull_request && contains(github.event.comment.body, 'code-review: done'))
+    runs-on: ubuntu-latest
+    steps:
+      # The action of this checkout, not a tag: this repository tests its own gate. The checkout is
+      # of the default branch on a comment and of the pull request's merge commit otherwise.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./code-review

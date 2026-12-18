@@ -1,2 +1,118 @@
 # ci-workflows
-Reusable GitHub Actions workflows and actions: Dependabot auto-merge re-arm, CI aggregate gate, code-review gate
+
+Shared GitHub Actions pieces for the repositories of one maintainer, defined once and versioned
+with a moving `v1` tag. Nothing here is specific to a project.
+
+| Piece | Kind | Purpose |
+|---|---|---|
+| `.github/workflows/dependabot-automerge.yml` | reusable workflow | Turn on auto-merge for Dependabot pull requests and re-arm it on events; arm reviewed pull requests. |
+| `check-needs` | composite action | The aggregate `CI passed` gate: every needed job must have succeeded (fail closed). |
+| `code-review` | composite action | The `code-review` gate: green only when a review marker comment names the current head SHA. |
+| `arm-reviewed` | composite action | List open pull requests whose review marker names the current head (used by the Dependabot workflow). |
+
+`check-needs` and `code-review` are composite actions, not reusable workflows, on purpose: a job
+that calls a reusable workflow is reported as `<caller job> / <called job>`, while a job that only
+runs an action keeps its own name. The required checks `CI passed` and `code-review` therefore
+keep their names in the branch rules.
+
+## `CI passed`
+
+```yaml
+  ok:
+    name: CI passed
+    if: always()
+    needs: [build, test, tests-changed]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ansromanov/ci-workflows/check-needs@v1
+        with:
+          needs: ${{ toJSON(needs) }}
+          allow-skipped: tests-changed          # may be skipped on a push
+          allow-skipped-pr: docker              # may be skipped on a pull request (path filter)
+```
+
+Anything but `success` fails: a failure, a cancellation, an empty result, and a skip that is not
+listed for the event. `allow-skipped` applies to every event except a pull request,
+`allow-skipped-pr` to pull requests only.
+
+## `code-review`
+
+The author reviews the pull request (`/code-review`), fixes the findings, and comments
+
+```
+<!-- code-review: done --> head <full 40-character head SHA>: findings fixed
+```
+
+The gate is green when such a comment, which must open with the marker, written by a trusted author
+(`author_association` in `trusted-associations`, default `OWNER,MEMBER,COLLABORATOR`), names the
+pull request's current head SHA. A new push moves the head and resets the gate. Dependabot pull
+requests and release pull requests (`chore(release)` title or `release/next` branch) pass
+automatically.
+
+```yaml
+# .github/workflows/code-review.yml
+name: code-review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+  pull-requests: read
+  actions: write      # to re-run the pull request's run when the marker comment arrives
+jobs:
+  code-review:
+    # A comment starts the job only when it is a review marker on a pull request.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event.issue.pull_request && contains(github.event.comment.body, 'code-review: done'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ansromanov/ci-workflows/code-review@v1
+```
+
+On `pull_request` the job fails until the marker exists. A comment cannot change the check of the
+pull request's commit, so on `issue_comment` the job re-runs the latest `pull_request` run for the
+head, which then sees the comment. Require the check `code-review` in the branch rules next to
+`CI passed`.
+
+## Dependabot auto-merge
+
+The caller owns the triggers; the workflow holds the logic.
+
+```yaml
+# .github/workflows/dependabot-automerge.yml
+name: Dependabot auto-merge
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  issue_comment:
+    types: [created, edited]
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  dependabot:
+    uses: ansromanov/ci-workflows/.github/workflows/dependabot-automerge.yml@v1
+    secrets:
+      RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+```
+
+## Development
+
+`python3 -m unittest discover -s tests`. Changes go through a pull request; `v1` is moved by the
+maintainer after a merge.
+
+## License
+
+Licensed under either of Apache License 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or MIT
+([LICENSE-MIT](LICENSE-MIT)) at your option.
