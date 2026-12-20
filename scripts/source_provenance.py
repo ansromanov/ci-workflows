@@ -6,7 +6,7 @@ pull request title, body and every commit message for a derivation phrase (porte
 adapted, copied ...) followed on the same sentence by a listed name. Plain mentions ("imports files
 that X exports") pass. Names that are also ordinary words need a project word next to them.
 
-Environment: GITHUB_TOKEN, GITHUB_REPOSITORY, PR_NUMBER, optional NAMES (comma list; replaces the
+Environment: GH_TOKEN, GITHUB_REPOSITORY, PR_NUMBER, optional NAMES (comma list; replaces the
 default list) and EXTRA_NAMES (comma list; added to it).
 """
 import json
@@ -23,15 +23,17 @@ DEFAULT_NAMES = [
 AMBIGUOUS = {"surge", "vital", "audacity"}
 PROJECT_WORD = r"(?:xt\s+)?(?:source|code|codebase|synth|plugin|project|repo|repository|implementation)\b"
 DERIVATION = (
-    r"\b(?:port(?:ed|ing)?|translat(?:ed|ion|ing)|based|derived|adapted|copied|rewritten|"
-    r"reimplement\w*|transcribed|converted|lifted|taken)\b"
+    r"\b(?:ports?|ported|porting|translat(?:ed|ion|ing)|based|basing|derived|derivative|adapted|"
+    r"copi(?:ed|es)|copy|clone|cloned|rewritten|reimplement\w*|transcribed|converted|lifted|taken)\b"
 )
 
 
 def pattern(name):
     token = re.escape(name).replace(r"\-", r"[-_ ]?")
-    tail = rf"\s+{PROJECT_WORD}" if name in AMBIGUOUS else r"(?![\w])"
-    return re.compile(rf"{DERIVATION}[^.\n]{{0,60}}?(?<![\w]){token}{tail}", re.IGNORECASE)
+    tail = rf"(?:'s)?\s+{PROJECT_WORD}" if name in AMBIGUOUS else r"(?![A-Za-z_])"
+    # Up to 60 characters between the phrase and the name; a sentence end (". ") or a line end stops it.
+    gap = r"(?:(?!\.\s)[^\n]){0,60}?"
+    return re.compile(rf"{DERIVATION}{gap}(?<![\w]){token}{tail}", re.IGNORECASE)
 
 
 def findings(fields, names=None):
@@ -53,7 +55,10 @@ def gh_lines(path, jq):
 
 
 def main():
-    repo, number = os.environ["GITHUB_REPOSITORY"], os.environ["PR_NUMBER"]
+    repo, number = os.environ["GITHUB_REPOSITORY"], os.environ.get("PR_NUMBER", "")
+    if not number:
+        print("[source-provenance] not a pull request event; nothing to check")
+        return 0
     names = [n.strip() for n in os.environ.get("NAMES", "").split(",") if n.strip()] or list(DEFAULT_NAMES)
     names += [n.strip() for n in os.environ.get("EXTRA_NAMES", "").split(",") if n.strip()]
     pr = gh_lines(f"repos/{repo}/pulls/{number}", "{title, body}")[0]

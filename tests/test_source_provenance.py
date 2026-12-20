@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from source_provenance import findings  # noqa: E402
@@ -8,7 +9,7 @@ from source_provenance import findings  # noqa: E402
 
 class FindingsTest(unittest.TestCase):
     def hit(self, text):
-        return [f for f in findings({"title": text})]
+        return findings({"title": text})
 
     def test_claims_are_caught(self):
         for text in [
@@ -19,6 +20,10 @@ class FindingsTest(unittest.TestCase):
             "This is derived from the audacity code",
             "adapted from lsp-plugins compressor",
             "rubberband-based stretcher, copied from rubberband",
+            "Ported from fftw3 plan code",
+            "based on v2.0 of the Ardour6 meter code",
+            "a straight copy of Ardour's meter code",
+            "ported from Surge's filter code",
         ]:
             self.assertTrue(self.hit(text), text)
 
@@ -41,6 +46,13 @@ class FindingsTest(unittest.TestCase):
     def test_every_field_is_scanned(self):
         got = findings({"title": "fix: x", "body": "ok", "commit abc123": "Ported from dexed"})
         self.assertEqual([f[0] for f in got], ["commit abc123"])
+
+    def test_main_skips_without_a_pull_request(self):
+        import source_provenance
+
+        env = {"GITHUB_REPOSITORY": "o/r"}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(source_provenance.main(), 0)
 
     def test_extra_names(self):
         self.assertTrue(findings({"title": "port of foobar"}, names=["foobar"]))
