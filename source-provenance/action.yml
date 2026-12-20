@@ -1,0 +1,31 @@
+name: source-provenance
+description: >-
+  Fail a pull request whose title, body or commit messages say the change is ported from,
+  translated from or based on the source of a listed copyleft-licensed project. Run it on
+  `pull_request` events; it reads the pull request through the API, so no checkout is needed.
+inputs:
+  github-token:
+    description: Token that reads the pull request and its commits (pull-requests - read).
+    required: false
+    default: ${{ github.token }}
+  names:
+    description: Comma list of project names that replaces the built-in list. Empty keeps the built-in list.
+    required: false
+    default: ""
+  extra-names:
+    description: Comma list of project names added to the list.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: No derivation claim about a listed project
+      shell: bash
+      run: python3 "$ACTION_PATH/../scripts/source_provenance.py"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        NAMES: ${{ inputs.names }}
+        EXTRA_NAMES: ${{ inputs.extra-names }}

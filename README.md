@@ -7,6 +7,7 @@ with a moving `v1` tag. Nothing here is specific to a project.
 |---|---|---|
 | `.github/workflows/dependabot-automerge.yml` | reusable workflow | Turn on auto-merge for Dependabot pull requests and re-arm it on events; arm reviewed pull requests. |
 | `check-needs` | composite action | The aggregate `CI passed` gate: every needed job must have succeeded (fail closed). |
+| `source-provenance` | composite action | Fails a pull request whose title, body or commits say the change is ported from, or based on the source of, a listed copyleft-licensed project. |
 | `code-review` | composite action | The `code-review` gate: green only when a review marker comment names the current head SHA. |
 | `arm-reviewed` | composite action | List open pull requests whose review marker names the current head (used by the Dependabot workflow). |
 
@@ -98,6 +99,20 @@ On `pull_request` the job fails until the marker exists. A comment cannot change
 pull request's commit, so on `issue_comment` the job re-runs the latest `pull_request` run for the
 head, which then sees the comment. Require the check `code-review` in the branch rules next to
 `CI passed`.
+
+## `source-provenance`
+
+```yaml
+jobs:
+  source-provenance:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: ansromanov/ci-workflows/source-provenance@v1
+```
+
+Run it on `pull_request` events (no checkout needed). `names` replaces the built-in list, `extra-names` adds to it.
 
 ## Dependabot auto-merge
 
