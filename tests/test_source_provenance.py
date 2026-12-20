@@ -23,7 +23,7 @@ class FindingsTest(unittest.TestCase):
             "Ported from fftw3 plan code",
             "based on v2.0 of the Ardour6 meter code",
             "a straight copy of Ardour's meter code",
-            "ported from Surge's filter code",
+            "ported from Surge's source",
         ]:
             self.assertTrue(self.hit(text), text)
 
