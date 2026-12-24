@@ -1,10 +1,10 @@
 name: ci-tree
 description: >-
   Record (`write`) and check (`read`) the `ci/tree` commit status, the proof that a git tree already
-  passed CI. Any doubt reports nothing to skip; the step never fails the job. See README.
+  passed CI; in a pull request `read` accepts `signoff/<check>` statuses. Any doubt reports nothing to skip; the step never fails the job. See README.
 inputs:
   mode:
-    description: "`read` (on a push to the default branch) or `write` (last job of a pull request run)."
+    description: "`read` (on a push to the default branch, or in a pull request for signoffs) or `write` (last job of a pull request run)."
     required: true
   needs:
     description: For `write`, the JSON of the needs context (toJSON of needs).

@@ -10,6 +10,10 @@ successful pull_request run of this same workflow on the pull request head.
 Fail closed: any doubt (no status, another tree, author or run, a fork, an API error, a change to CI,
 toolchain or lock files) reports nothing, which means a full run. Neither mode fails the job.
 
+`read` on a pull_request run accepts a local signoff instead: a `signoff/<check>` status on the head
+commit, for the checks and authors under `signoff` in the config, when the tree CI checked out is the
+tree of that head. It never counts on the default branch.
+
 The config (checks, authors, wait_seconds, protected) is a JSON file read from the base branch through
 the API, never from the checkout, so a change cannot widen its own rules.
 
@@ -35,6 +39,7 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Tuple
 
 CONTEXT = "ci/tree"
+SIGNOFF_CONTEXT = "signoff/"  # gh-signoff's status context is signoff/<check>
 DEFAULT_WAIT_SECONDS = 15
 POLL_SECONDS = 3
 MAX_DESCRIPTION = 140
@@ -137,7 +142,12 @@ def load_config(api: Any, repo: str, path: str, ref: str) -> Dict[str, Any]:
         raise Doubt("config: `wait_seconds` must be a number from 0 to 300")
     if not _strings(protected):
         raise Doubt("config: `protected` must be a list of patterns")
-    return {"checks": checks, "authors": authors, "wait_seconds": wait, "protected": protected + [path]}
+    only_when = config.get("only_when", {})
+    if not (isinstance(only_when, dict) and all(
+            isinstance(v, dict) and v and all(isinstance(x, str) for x in v.values()) for v in only_when.values())):
+        raise Doubt("config: `only_when` must map job ids to required output values")
+    return {"checks": checks, "authors": authors, "wait_seconds": wait, "protected": protected + [path],
+            "only_when": only_when, "signoff": config.get("signoff")}
 
 
 def is_protected(name: str, patterns: List[str]) -> bool:
@@ -167,6 +177,8 @@ def read_proof(
 
 def _read(api, repo, event_name, event, sha, config_path, server, workflow_ref, sleep, clock,
           run_id) -> Tuple[List[str], str]:
+    if event_name == "pull_request":
+        return _read_signoff(api, repo, event, sha, config_path, sleep, clock)
     branch = event["repository"]["default_branch"]
     if event_name != "push" or event["ref"] != f"refs/heads/{branch}" or event.get("forced"):
         raise Doubt("not a plain push to the default branch")
@@ -229,6 +241,61 @@ def _read(api, repo, event_name, event, sha, config_path, server, workflow_ref, 
     return skip, f"the pushed tree passed these jobs in the pull request: {', '.join(skip) or '(none configured)'}"
 
 
+def _read_signoff(api, repo, event, sha, config_path, sleep, clock) -> Tuple[List[str], str]:
+    pr = event["pull_request"]
+    head = pr["head"]["sha"]
+    if (pr["head"]["repo"] or {}).get("full_name") != repo:
+        raise Doubt("the pull request comes from a fork")
+    config = load_config(api, repo, config_path, pr["base"]["sha"])
+    signoff = config["signoff"]
+    if signoff is None:
+        raise Doubt("no `signoff` list in the config of the base branch")
+    checks, authors = (signoff.get("checks"), signoff.get("authors")) if isinstance(signoff, dict) else (None, None)
+    if not (isinstance(checks, dict) and checks and _strings(authors) and authors):
+        raise Doubt("config: `signoff` needs `checks` (an object) and `authors`")
+
+    files: List[Dict[str, Any]] = []
+    page = 1
+    while True:
+        batch = api.get(f"repos/{repo}/pulls/{int(pr['number'])}/files?per_page=100&page={page}")
+        files += batch
+        if len(files) >= MAX_FILES:
+            raise Doubt("too many changed files to check them all")
+        if len(batch) < 100:
+            break
+        page += 1
+    for item in files:
+        for name in (item["filename"], item.get("previous_filename")):
+            if name and is_protected(name, config["protected"]):
+                raise Doubt(f"`{name}` changed: never skipped")
+
+    # CI tests what it checked out: GitHub the merge commit of the head and the base, Gitea the head.
+    tested = api.get(f"repos/{repo}/git/commits/{sha}")
+    if getattr(api, "gitea", False):
+        if sha != head:
+            raise Doubt("the run's commit is not this head")
+    else:
+        if head not in [p["sha"] for p in tested["parents"]]:
+            raise Doubt("the run's commit is not the merge commit of this head")
+        if tested["tree"]["sha"] != api.get(f"repos/{repo}/git/commits/{head}")["tree"]["sha"]:
+            raise Doubt("the branch is behind its base: the signed tree differs from the tested tree")
+
+    deadline = clock() + config["wait_seconds"]
+    while True:
+        statuses = api.get(f"repos/{repo}/commits/{head}/statuses?per_page=100")
+        newest = {check: next((s for s in statuses if s["context"] == SIGNOFF_CONTEXT + check), None)  # newest first
+                  for check in checks}
+        left = deadline - clock()
+        if all(newest.values()) or left <= 0:
+            break
+        sleep(min(POLL_SECONDS, left))
+    skip = [check for check, status in newest.items()
+            if status and status["state"] == "success" and (status["creator"] or {}).get("login") in authors]
+    if not skip:
+        raise Doubt("no valid signoff on the pull request head")
+    return skip, f"signed off on the pull request head: {', '.join(skip)}"
+
+
 def _merged_head(api, repo, sha, branch):
     """Head of the one pull request merged as `sha`; None when none is listed (yet)."""
     pulls = [
@@ -284,6 +351,9 @@ def write_proof(
     description = f"tree={commit['tree']['sha']} checks="
     names: List[str] = []
     for check in config["checks"]:  # a job that was skipped did not pass here, so it is not recorded
+        outputs = needs.get(check, {}).get("outputs") or {}
+        if any(outputs.get(k) != v for k, v in config["only_when"].get(check, {}).items()):
+            continue  # it left something out in this run
         if results.get(check) == "success" and len(description + ",".join(names + [check])) <= MAX_DESCRIPTION:
             names.append(check)
         elif results.get(check) == "success":

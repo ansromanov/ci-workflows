@@ -435,6 +435,124 @@ class MainTest(unittest.TestCase):
         self.assertEqual(self.run_main({"MODE": "write"}), "skip=[]\nskip-list=\n")
         self.assertEqual(self.run_main({}), "skip=[]\nskip-list=\n")
 
+PR_FILES = f"repos/{REPO}/pulls/5/files?per_page=100&page=1"
+MERGE_PATH = f"repos/{REPO}/git/commits/{MERGE}"
+HEAD_PATH = f"repos/{REPO}/git/commits/{HEAD}"
+S_STATUS = f"repos/{REPO}/commits/{HEAD}/statuses?per_page=100"
+S_CONFIG = dict(CONFIG, signoff={"authors": ["dev"], "checks": {"test-linux": ["make test"]}})
+
+
+def signoff(author="dev", state="success", context="signoff/test-linux"):
+    return {"context": context, "state": state, "creator": {"login": author}, "target_url": None,
+            "description": "dev signed off"}
+
+
+def signed(config=S_CONFIG, statuses=None, files=("src/a.rs",), merge_tree=TREE, parents=(PARENT, HEAD)):
+    return {
+        CONFIG_PATH: json.dumps(config),
+        PR_FILES: [{"filename": f} for f in files],
+        MERGE_PATH: {"tree": {"sha": merge_tree}, "parents": [{"sha": p} for p in parents]},
+        HEAD_PATH: {"tree": {"sha": TREE}, "parents": []},
+        S_STATUS: [signoff()] if statuses is None else statuses,
+    }
+
+
+def pr_read(api, head_repo=REPO, **kw):
+    event = dict(pr_event(head_repo), repository={"default_branch": "main"})
+    event["pull_request"]["number"] = 5
+    return ci_tree.read_proof(api, REPO, "pull_request", event, MERGE, ".github/ci-proof.json",
+                              server=SERVER, workflow_ref=WORKFLOW_REF, **kw)[0]
+
+
+class SignoffTest(unittest.TestCase):
+    def test_a_valid_signoff_skips_the_listed_check(self):
+        self.assertEqual(pr_read(FakeApi(signed())), ["test-linux"])
+
+    def test_full_run(self):
+        cases = {
+            "no status": signed(statuses=[]),
+            "other author": signed(statuses=[signoff(author="someone")]),
+            "failed": signed(statuses=[signoff(state="failure")]),
+            "newest decides": signed(statuses=[signoff(state="pending"), signoff()]),
+            "unlisted check": signed(statuses=[signoff(context="signoff/test-windows")]),
+            "branch behind the base": signed(merge_tree=OTHER),
+            "merge commit of another head": signed(parents=(PARENT, OTHER)),
+            "workflow changed": signed(files=(".github/workflows/ci.yml",)),
+            "signoff list changed": signed(files=(".github/ci-proof.json",)),
+            "lock file changed": signed(files=("Cargo.lock",)),
+            "toolchain changed": signed(files=("rust-toolchain.toml",)),
+            "no signoff list": signed(config=CONFIG),
+            "bad signoff list": signed(config=dict(CONFIG, signoff={"checks": ["a"], "authors": ["dev"]})),
+            "no authors": signed(config=dict(CONFIG, signoff={"checks": {"test-linux": []}, "authors": []})),
+        }
+        for name, routes in cases.items():
+            with self.subTest(name):
+                self.assertEqual(pr_read(FakeApi(routes)), [])
+
+    def test_fork_and_api_error(self):
+        self.assertEqual(pr_read(FakeApi(signed()), head_repo="stranger/repo"), [])
+        for path in signed():
+            with self.subTest(path=path):
+                broken = signed()
+                broken[path] = OSError("HTTP 500")
+                self.assertEqual(pr_read(FakeApi(broken)), [])
+
+    def test_waits_for_a_late_status(self):
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        config = dict(S_CONFIG, wait_seconds=15)
+        late = FakeApi(signed(config=config, statuses=[Step([]), Step([signoff()])]))
+        self.assertEqual(pr_read(late, sleep=sleep, clock=lambda: now[0]), ["test-linux"])
+        now[0] = 0.0
+        self.assertEqual(pr_read(FakeApi(signed(config=config, statuses=[])), sleep=sleep, clock=lambda: now[0]), [])
+        self.assertEqual(now[0], 15)
+
+    def test_a_signoff_never_lets_the_default_branch_skip(self):
+        # A false signoff is caught by the full run on the default branch.
+        api = FakeApi(routes(config=S_CONFIG, statuses=[signoff()]))
+        self.assertEqual(read(api), [])
+
+    def test_gitea_tests_the_head_itself(self):
+        base = f"repos/{REPO}"
+        api = FakeGitea({
+            G_CONFIG_PATH: json.dumps(S_CONFIG),
+            f"{base}/pulls/5/files?per_page=100&page=1": [{"filename": "src/a.rs"}],
+            f"{base}/git/commits/{HEAD}": {"commit": {"tree": {"sha": TREE}}, "parents": [{"sha": PARENT}]},
+            G_STATUS: {"statuses": [{"context": "signoff/test-linux", "status": "success",
+                                     "creator": {"login": "dev"}, "description": "", "target_url": ""}]},
+        })
+        event = dict(pr_event(), repository={"default_branch": "main"})
+        event["pull_request"]["number"] = 5
+        skip = ci_tree.read_proof(api, REPO, "pull_request", event, HEAD, ".github/ci-proof.json",
+                                  server=G_SERVER, workflow_ref="")[0]
+        self.assertEqual(skip, ["test-linux"])
+
+
+class OnlyWhenTest(unittest.TestCase):
+    CONFIG = dict(CONFIG, only_when={"test-linux": {"ui": "run"}})
+
+    def recorded(self, outputs):
+        api = FakeApi(write_routes(self.CONFIG))
+        needs = dict(NEEDS, **{"test-linux": {"result": "success", "outputs": outputs}})
+        write(api, needs)
+        return api.posts[0][1]["description"].split("checks=")[1]
+
+    def test_a_job_that_ran_in_full_is_recorded(self):
+        self.assertEqual(self.recorded({"ui": "run"}), "test-linux,test-windows")
+
+    def test_a_job_that_left_tests_out_is_not_recorded(self):
+        for outputs in ({"ui": "skip"}, {}):
+            with self.subTest(outputs=outputs):
+                self.assertEqual(self.recorded(outputs), "test-windows")
+
+    def test_bad_only_when_writes_nothing(self):
+        api = FakeApi(write_routes(dict(CONFIG, only_when={"test-linux": "run"})))
+        with self.assertRaises(ci_tree.Doubt):
+            write(api)
+        self.assertEqual(api.posts, [])
 
 if __name__ == "__main__":
     unittest.main()
