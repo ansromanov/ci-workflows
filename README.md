@@ -113,6 +113,18 @@ The required check stays `CI passed`; branch rules do not change. Three things t
 
 A job that needs a skippable job needs its own `if:` too, or GitHub skips it unlisted and `CI passed` fails.
 
+### On Gitea
+
+Use `uses: https://github.com/ansromanov/ci-workflows/ci-tree@<sha>`; the script detects Gitea Actions.
+
+- `authors` is `["gitea-actions[bot]"]`: Gitea shows no creator for a status written by the workflow token
+  (a deleted account shows none either).
+- A pull request run tests the head, so only a pull request that was up to date with the default branch
+  gives a proof that matches. Merge commits and squashes are both accepted.
+- There is no `statuses` permission: writing needs `contents: write`. Give it to a job of its own that
+  needs `CI passed`, checks nothing out and runs only this action; give the other jobs `contents: read`,
+  `actions: read`, `pull-requests: read`.
+
 ## `code-review`
 
 The author reviews the pull request (`/code-review`), fixes the findings, and comments
