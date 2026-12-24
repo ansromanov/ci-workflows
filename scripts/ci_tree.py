@@ -13,9 +13,13 @@ toolchain or lock files) reports nothing, which means a full run. Neither mode f
 The config (checks, authors, wait_seconds, protected) is a JSON file read from the base branch through
 the API, never from the checkout, so a change cannot widen its own rules.
 
+Gitea Actions (`GITEA_ACTIONS=true`) runs the same checks through `GiteaApi`, with three differences of
+the forge: a pull_request run checks out the head (not a merge commit), a merge may be a merge commit
+whose second parent is that head, and a status written by the workflow token has no creator.
+
 Environment: MODE (read|write), GH_TOKEN, REPO, EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_SHA, CONFIG,
 NEEDS (write), RUN_URL (write), GITHUB_API_URL, GITHUB_OUTPUT, GITHUB_SERVER_URL and
-GITHUB_WORKFLOW_REF (read).
+GITHUB_WORKFLOW_REF (read); GITHUB_RUN_ID (read, Gitea).
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Tuple
 
@@ -34,6 +39,9 @@ DEFAULT_WAIT_SECONDS = 15
 POLL_SECONDS = 3
 MAX_DESCRIPTION = 140
 MAX_FILES = 300  # the commit API lists this many at most per page: more means an incomplete list
+# Gitea shows no creator for the workflow token (nor for a deleted account); brackets are not allowed
+# in a user name, so no account can carry this one.
+GITEA_BOT = "gitea-actions[bot]"
 DESCRIPTION = re.compile(r"tree=([0-9a-f]{40}) checks=([^\s]+)")
 
 # Never skipped, whatever the config says (it can only add patterns). The reason is the build cache, not
@@ -54,6 +62,9 @@ class Doubt(Exception):
 
 
 class Api:
+    gitea = False
+    auth = "Bearer"
+
     def __init__(self, base: str, token: str) -> None:
         self.base, self.token = base.rstrip("/"), token
 
@@ -61,7 +72,7 @@ class Api:
         request = urllib.request.Request(
             f"{self.base}/{path}",
             data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": f"Bearer {self.token}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28"},
+            headers={"Authorization": f"{self.auth} {self.token}", "Accept": accept, "X-GitHub-Api-Version": "2022-11-28"},
         )
         with urllib.request.urlopen(request, timeout=20) as response:
             return response.read().decode()
@@ -73,6 +84,39 @@ class Api:
 
     def post(self, path: str, body: Dict[str, str]) -> None:
         self._call(path, body)
+
+
+class GiteaApi(Api):
+    """Gitea's API behind the GitHub paths and reply shapes that the reader and writer use."""
+
+    gitea = True
+    auth = "token"
+
+    def get(self, path: str, raw: bool = False) -> Any:
+        _, owner, name, rest = path.split("/", 3)
+        repo = f"repos/{owner}/{name}"
+        if rest.startswith("contents/"):
+            return self._call(f"{repo}/raw/{rest[len('contents/'):]}")
+        if re.fullmatch(r"commits/[0-9a-f]{40}", rest):
+            return super().get(f"{repo}/git/{rest}")
+        if rest.startswith("git/commits/"):
+            commit = super().get(path)
+            return {"tree": commit["commit"]["tree"], "parents": commit["parents"]}
+        if rest.endswith("/pulls"):
+            try:
+                return [super().get(f"{repo}/{rest[:-1]}")]
+            except urllib.error.HTTPError as error:
+                if error.code == 404:  # not listed (yet)
+                    return []
+                raise
+        if "/statuses?" in rest:  # the newest status of each context
+            combined = super().get(f"{repo}/{rest.split('/statuses?')[0]}/status?limit=50")
+            return [
+                {"context": s["context"], "state": s["status"], "creator": s.get("creator") or {"login": GITEA_BOT},
+                 "target_url": s.get("target_url"), "description": s.get("description")}
+                for s in combined.get("statuses") or []
+            ]
+        return super().get(path)
 
 
 def _strings(value: Any) -> bool:
@@ -109,23 +153,27 @@ def is_protected(name: str, patterns: List[str]) -> bool:
 def read_proof(
     api: Any, repo: str, event_name: str, event: Dict[str, Any], sha: str, config_path: str,
     server: str, workflow_ref: str, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+    run_id: str = "",
 ) -> Tuple[List[str], str]:
     """(jobs that may be skipped, reason). An empty list means a full run."""
     try:
-        return _read(api, repo, event_name, event, sha, config_path, server, workflow_ref, sleep, clock)
+        return _read(api, repo, event_name, event, sha, config_path, server.rstrip("/"), workflow_ref, sleep, clock,
+                     run_id)
     except Doubt as doubt:
         return [], str(doubt)
     except Exception as error:  # API error or an unexpected reply
         return [], f"cannot verify: {type(error).__name__}: {error}"
 
 
-def _read(api, repo, event_name, event, sha, config_path, server, workflow_ref, sleep, clock) -> Tuple[List[str], str]:
+def _read(api, repo, event_name, event, sha, config_path, server, workflow_ref, sleep, clock,
+          run_id) -> Tuple[List[str], str]:
     branch = event["repository"]["default_branch"]
     if event_name != "push" or event["ref"] != f"refs/heads/{branch}" or event.get("forced"):
         raise Doubt("not a plain push to the default branch")
     commit = api.get(f"repos/{repo}/commits/{sha}")
     parents = [p["sha"] for p in commit["parents"]]
-    if parents != [event["before"]]:
+    gitea = getattr(api, "gitea", False)
+    if parents[:1] != [event["before"]] or len(parents) > (2 if gitea else 1):
         raise Doubt("the push is not exactly one squashed commit")
     config = load_config(api, repo, config_path, parents[0])
 
@@ -137,9 +185,12 @@ def _read(api, repo, event_name, event, sha, config_path, server, workflow_ref, 
             if name and is_protected(name, config["protected"]):
                 raise Doubt(f"`{name}` changed: never skipped")
 
-    if not workflow_ref.startswith(f"{repo}/"):
+    if gitea:  # no GITHUB_WORKFLOW_REF there: ask which file this run is
+        workflow = api.get(f"repos/{repo}/actions/runs/{int(run_id)}")["path"].split("@")[0]
+    elif not workflow_ref.startswith(f"{repo}/"):
         raise Doubt("cannot tell which workflow is reading")
-    workflow = workflow_ref[len(repo) + 1:].split("@")[0]
+    else:
+        workflow = workflow_ref[len(repo) + 1:].split("@")[0]
 
     # Right after a merge the pull request may not be listed yet, the status may be late and the run
     # behind it may still be finishing: those three wait; anything wrong ends the wait at once.
@@ -151,6 +202,8 @@ def _read(api, repo, event_name, event, sha, config_path, server, workflow_ref, 
         status = None
         if head is None:
             missing = "no merged pull request for this commit"
+        elif len(parents) == 2 and parents[1] != head:
+            raise Doubt("the merge commit's second parent is not the pull request head")
         else:
             statuses = api.get(f"repos/{repo}/commits/{head}/statuses?per_page=100")
             status = next((s for s in statuses if s["context"] == CONTEXT), None)  # newest first
@@ -223,7 +276,10 @@ def write_proof(
         return "a needed job did not succeed: nothing written"
     config = load_config(api, repo, config_path, pr["base"]["sha"])
     commit = api.get(f"repos/{repo}/git/commits/{sha}")
-    if head not in [p["sha"] for p in commit["parents"]]:
+    if getattr(api, "gitea", False):
+        if sha != head:
+            return "the run's commit is not this head: nothing written"
+    elif head not in [p["sha"] for p in commit["parents"]]:
         return "the run's commit is not the merge commit of this head: nothing written"
     description = f"tree={commit['tree']['sha']} checks="
     names: List[str] = []
@@ -246,14 +302,17 @@ def main() -> int:
         env = os.environ
         with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
             event = json.load(f)
-        api = Api(env.get("GITHUB_API_URL") or "https://api.github.com", env["GH_TOKEN"])
+        forge = GiteaApi if env.get("GITEA_ACTIONS") == "true" else Api
+        api = forge(env.get("GITHUB_API_URL") or "https://api.github.com", env["GH_TOKEN"])
         common = (api, env["REPO"], env["EVENT_NAME"], event, env["GITHUB_SHA"], env["CONFIG"])
         if env["MODE"] == "read":
             skip, reason = read_proof(
-                *common, server=env["GITHUB_SERVER_URL"], workflow_ref=env["GITHUB_WORKFLOW_REF"])
+                *common, server=env["GITHUB_SERVER_URL"], workflow_ref=env.get("GITHUB_WORKFLOW_REF", ""),
+                run_id=env.get("GITHUB_RUN_ID", ""))
             print(f"{'skip' if skip else 'full run'}: {reason}")
         elif env["MODE"] == "write":
-            print(write_proof(*common, json.loads(env["NEEDS"]), env["RUN_URL"]))
+            run_url = re.sub(r"(?<!:)//+", "/", env["RUN_URL"])  # Gitea's server_url ends with a slash
+            print(write_proof(*common, json.loads(env["NEEDS"]), run_url))
         else:
             print(f"::warning::unknown mode {env['MODE']!r}")
     except Exception as error:  # never fail CI over the proof; no proof means a full run

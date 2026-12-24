@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -292,6 +293,130 @@ class WriteTest(unittest.TestCase):
         api = FakeApi(other)
         write(api)
         self.assertEqual(api.posts, [])
+
+
+G_SERVER = "https://git.example.org"
+G_BOT = "gitea-actions[bot]"
+G_RUN_URL = f"{G_SERVER}/{REPO}/actions/runs/7"
+G_CONFIG = dict(CONFIG, authors=[G_BOT])
+G_CONFIG_PATH = f"repos/{REPO}/raw/.github/ci-proof.json?ref={PARENT}"
+G_COMMIT = f"repos/{REPO}/git/commits/{SHA}"
+G_PULL = f"repos/{REPO}/commits/{SHA}/pull"
+G_STATUS = f"repos/{REPO}/commits/{HEAD}/status?limit=50"
+G_OWN_RUN = f"repos/{REPO}/actions/runs/9"
+
+
+class FakeGitea(ci_tree.GiteaApi):
+    """The real path and shape translation over canned Gitea replies."""
+
+    def __init__(self, routes):
+        super().__init__("https://git.example.org/api/v1", "t")
+        self.routes, self.posts = routes, []
+
+    def _call(self, path, body=None, accept=""):
+        if body is not None:
+            self.posts.append((path, body))
+            return "{}"
+        if path not in self.routes:
+            raise urllib.error.HTTPError(path, 404, "not found", {}, None)
+        value = self.routes[path]
+        return value if isinstance(value, str) else json.dumps(value)
+
+
+def g_status(creator=None, state="success", tree=TREE, url=G_RUN_URL):
+    return {"context": "ci/tree", "status": state, "creator": creator, "target_url": url,
+            "description": f"tree={tree} checks=test-linux,test-windows"}
+
+
+def g_run(**changes):
+    return dict(run(path="ci.yml@refs/pull/3/head"), **changes)
+
+
+def g_routes(parents=(PARENT, HEAD), statuses=None, proof_run=None, files=("src/main.rs",), pull=True):
+    routes = {
+        G_COMMIT: {"commit": {"tree": {"sha": TREE}}, "parents": [{"sha": p} for p in parents],
+                   "files": [{"filename": f, "status": "modified"} for f in files]},
+        G_CONFIG_PATH: json.dumps(G_CONFIG),
+        G_STATUS: {"statuses": [g_status()] if statuses is None else statuses},
+        f"repos/{REPO}/actions/runs/7": g_run() if proof_run is None else proof_run,
+        G_OWN_RUN: g_run(path="ci.yml@refs/heads/main", event="push", head_sha=SHA),
+    }
+    if pull:
+        routes[G_PULL] = {"merge_commit_sha": SHA, "merged_at": "2026-01-01T00:00:00Z", "base": {"ref": "main"},
+                          "head": {"sha": HEAD, "repo": {"full_name": REPO}}}
+    return routes
+
+
+def g_read(api, server=G_SERVER + "/"):
+    return ci_tree.read_proof(api, REPO, "push", push(), SHA, ".github/ci-proof.json", server=server,
+                              workflow_ref="", run_id="9")[0]
+
+
+class GiteaTest(unittest.TestCase):
+    def test_merge_commit_and_squash_are_accepted(self):
+        for parents in ((PARENT, HEAD), (PARENT,)):
+            with self.subTest(parents=parents):
+                self.assertEqual(g_read(FakeGitea(g_routes(parents=parents))), ["test-linux", "test-windows"])
+
+    def test_full_run(self):
+        cases = {
+            "second parent is not the head": g_routes(parents=(PARENT, OTHER)),
+            "another first parent": g_routes(parents=(OTHER, HEAD)),
+            "written by a person": g_routes(statuses=[g_status(creator={"login": "someone"})]),
+            "a person named like the bot": g_routes(statuses=[g_status(creator={"login": "gitea-actions"})]),
+            "failed status": g_routes(statuses=[g_status(state="failure")]),
+            "another tree": g_routes(statuses=[g_status(tree=OTHER)]),
+            "no status": g_routes(statuses=[]),
+            "no pull request": g_routes(pull=False),
+            "another workflow": g_routes(proof_run=g_run(path="other.yml@refs/pull/3/head")),
+            "push run": g_routes(proof_run=g_run(event="push")),
+            "failed run": g_routes(proof_run=g_run(conclusion="failure")),
+            "workflow changed": g_routes(files=(".gitea/workflows/ci.yml",)),
+        }
+        for name, routes in cases.items():
+            with self.subTest(name):
+                self.assertEqual(g_read(FakeGitea(routes)), [])
+
+    def test_unreadable_own_run(self):
+        routes = g_routes()
+        del routes[G_OWN_RUN]
+        self.assertEqual(g_read(FakeGitea(routes)), [])
+
+    def test_write_records_the_head_that_was_checked_out(self):
+        api = FakeGitea({G_CONFIG_PATH: json.dumps(G_CONFIG),
+                         f"repos/{REPO}/git/commits/{HEAD}": {"commit": {"tree": {"sha": TREE}},
+                                                              "parents": [{"sha": PARENT}]}})
+        ci_tree.write_proof(api, REPO, "pull_request", pr_event(), HEAD, ".github/ci-proof.json", NEEDS, G_RUN_URL)
+        self.assertEqual(api.posts, [(f"repos/{REPO}/statuses/{HEAD}", {
+            "state": "success", "context": "ci/tree", "target_url": G_RUN_URL,
+            "description": f"tree={TREE} checks=test-linux,test-windows"})])
+
+    def test_write_refuses_another_commit(self):
+        api = FakeGitea({G_CONFIG_PATH: json.dumps(G_CONFIG),
+                         f"repos/{REPO}/git/commits/{MERGE}": {"commit": {"tree": {"sha": TREE}},
+                                                               "parents": [{"sha": PARENT}, {"sha": HEAD}]}})
+        ci_tree.write_proof(api, REPO, "pull_request", pr_event(), MERGE, ".github/ci-proof.json", NEEDS, G_RUN_URL)
+        self.assertEqual(api.posts, [])
+
+    def test_main_picks_gitea_and_normalises_the_run_url(self):
+        seen = {}
+
+        def fake_write(api, *args):
+            seen["api"], seen["url"] = api, args[-1]
+            return "ok"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            event = os.path.join(tmp, "event.json")
+            with open(event, "w") as f:
+                json.dump(pr_event(), f)
+            env = {"MODE": "write", "GITEA_ACTIONS": "true", "GITHUB_EVENT_PATH": event, "GH_TOKEN": "t",
+                   "GITHUB_API_URL": "https://git.example.org/api/v1", "REPO": REPO, "EVENT_NAME": "pull_request",
+                   "GITHUB_SHA": HEAD, "CONFIG": "c", "NEEDS": "{}",
+                   "RUN_URL": f"{G_SERVER}//{REPO}/actions/runs/7"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(ci_tree, "write_proof", fake_write):
+                ci_tree.main()
+        self.assertIsInstance(seen["api"], ci_tree.GiteaApi)
+        self.assertEqual(seen["url"], G_RUN_URL)
 
 
 class MainTest(unittest.TestCase):
