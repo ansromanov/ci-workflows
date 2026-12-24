@@ -1,0 +1,42 @@
+name: ci-tree
+description: >-
+  Record (`write`) and check (`read`) the `ci/tree` commit status, the proof that a git tree already
+  passed CI. Any doubt reports nothing to skip; the step never fails the job. See README.
+inputs:
+  mode:
+    description: "`read` (on a push to the default branch) or `write` (last job of a pull request run)."
+    required: true
+  needs:
+    description: For `write`, the JSON of the needs context (toJSON of needs).
+    required: false
+    default: "{}"
+  config:
+    description: Path of the JSON config, read from the base branch through the API.
+    required: false
+    default: .github/ci-proof.json
+  github-token:
+    description: "`read` needs actions, contents, pull-requests and statuses read; `write` needs contents read and statuses write."
+    required: false
+    default: ${{ github.token }}
+outputs:
+  skip:
+    description: JSON array of job ids that may be skipped (`[]` means a full run).
+    value: ${{ steps.proof.outputs.skip }}
+  skip-list:
+    description: The same as a comma list, for check-needs `allow-skipped`.
+    value: ${{ steps.proof.outputs.skip-list }}
+runs:
+  using: composite
+  steps:
+    - id: proof
+      shell: bash
+      run: python3 "$ACTION_PATH/../scripts/ci_tree.py"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        MODE: ${{ inputs.mode }}
+        NEEDS: ${{ inputs.needs }}
+        CONFIG: ${{ inputs.config }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        EVENT_NAME: ${{ github.event_name }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
