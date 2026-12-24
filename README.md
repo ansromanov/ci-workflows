@@ -7,6 +7,7 @@ with a moving `v1` tag. Nothing here is specific to a project.
 |---|---|---|
 | `.github/workflows/dependabot-automerge.yml` | reusable workflow | Turn on auto-merge for Dependabot pull requests and re-arm it on events; arm reviewed pull requests. |
 | `check-needs` | composite action | The aggregate `CI passed` gate: every needed job must have succeeded (fail closed). |
+| `ci-tree` | composite action | Records that a tree passed CI in a pull request and lets the push to the default branch skip those jobs. |
 | `source-provenance` | composite action | Fails a pull request whose title, body or commits say the change is ported from, or based on the source of, a listed copyleft-licensed project. |
 | `code-review` | composite action | The `code-review` gate: green only when a review marker comment names the current head SHA. |
 | `arm-reviewed` | composite action | List open pull requests whose review marker names the current head (used by the Dependabot workflow). |
@@ -35,6 +36,75 @@ keep their names in the branch rules.
 Anything but `success` fails: a failure, a cancellation, an empty result, and a skip that is not
 listed for the event. `allow-skipped` applies to every event except a pull request,
 `allow-skipped-pr` to pull requests only.
+
+## `ci-tree`
+
+The last job of a pull request run writes the commit status `ci/tree` on the head commit:
+`tree=<tree of the tested merge commit> checks=<jobs that succeeded>`. After the squash merge the push
+to the default branch reads it and may skip those jobs, but only when the pushed tree is exactly the
+tested one and the status author is allowed.
+
+`.github/ci-proof.json`, read from the base branch (no file, or an invalid one, means a full run):
+
+```json
+{
+  "checks": ["test-linux", "test-windows"],
+  "authors": ["github-actions[bot]"],
+  "wait_seconds": 15,
+  "protected": ["tools/signoff*"]
+}
+```
+
+`checks` are job ids. `wait_seconds` (default 15) is how long the reader waits for a late status.
+
+Always a full run: no status, another tree or author, a failed API call, a pull request from a fork,
+anything but a one-commit push to the default branch, 300 or more changed files, or a change under
+`.github/` or `.gitea/`, to an `action.yml`, a toolchain file, a lock file, the config itself or a
+`protected` pattern (keep a signoff list under `.github/` or name it there).
+
+```yaml
+jobs:
+  changes:                       # runs first, on Linux
+    runs-on: ubuntu-latest
+    permissions: {contents: read, pull-requests: read, statuses: read}
+    outputs:
+      skip: ${{ steps.proof.outputs.skip }}
+      skip-list: ${{ steps.proof.outputs.skip-list }}
+    steps:
+      - id: proof
+        uses: ansromanov/ci-workflows/ci-tree@v1
+        with:
+          mode: read
+
+  test-windows:
+    needs: changes
+    if: "!contains(fromJSON(needs.changes.outputs.skip), 'test-windows')"
+    # ...
+
+  ok:
+    name: CI passed
+    if: always()
+    needs: [changes, test-linux, test-windows]
+    runs-on: ubuntu-latest
+    permissions: {contents: read, statuses: write}
+    steps:
+      - uses: ansromanov/ci-workflows/check-needs@v1
+        with:
+          needs: ${{ toJSON(needs) }}
+          allow-skipped: ${{ needs.changes.outputs.skip-list }}
+      - uses: ansromanov/ci-workflows/ci-tree@v1
+        with:
+          mode: write
+          needs: ${{ toJSON(needs) }}
+```
+
+The required check stays `CI passed`; branch rules do not change. Three things the caller must keep:
+
+- Grant `statuses: write` to the `ok` job only, never to a job that runs code from the pull request.
+- Skip whole jobs, not steps: a job that succeeds with its tests skipped is recorded as passed.
+- Test the default checkout (the merge commit): the recorded tree is that commit's tree.
+
+A job that needs a skippable job needs its own `if:` too, or GitHub skips it unlisted and `CI passed` fails.
 
 ## `code-review`
 
