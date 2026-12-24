@@ -15,7 +15,7 @@ inputs:
     required: false
     default: .github/ci-proof.json
   github-token:
-    description: "`read` needs contents, pull-requests and statuses read; `write` needs contents read and statuses write."
+    description: "`read` needs actions, contents, pull-requests and statuses read; `write` needs contents read and statuses write."
     required: false
     default: ${{ github.token }}
 outputs:

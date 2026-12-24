@@ -4,16 +4,18 @@
 `write` (last job of a pull request run): record on the pull request's head commit the tree that was
 tested (of the merge commit CI checked out) and the configured jobs that succeeded on it.
 `read` (push to the default branch): report the jobs that may be skipped because the pushed tree is
-exactly the recorded one and the status was written by an allowed author.
+exactly the recorded one, the status was written by an allowed author and the run it links to is a
+successful pull_request run of this same workflow on the pull request head.
 
-Fail closed: any doubt (no status, another tree or author, a fork, an API error, a change to CI,
+Fail closed: any doubt (no status, another tree, author or run, a fork, an API error, a change to CI,
 toolchain or lock files) reports nothing, which means a full run. Neither mode fails the job.
 
 The config (checks, authors, wait_seconds, protected) is a JSON file read from the base branch through
 the API, never from the checkout, so a change cannot widen its own rules.
 
 Environment: MODE (read|write), GH_TOKEN, REPO, EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_SHA, CONFIG,
-NEEDS (write), RUN_URL (write), GITHUB_API_URL, GITHUB_OUTPUT.
+NEEDS (write), RUN_URL (write), GITHUB_API_URL, GITHUB_OUTPUT, GITHUB_SERVER_URL and
+GITHUB_WORKFLOW_REF (read).
 """
 
 from __future__ import annotations
@@ -34,7 +36,10 @@ MAX_DESCRIPTION = 140
 MAX_FILES = 300  # the commit API lists this many at most per page: more means an incomplete list
 DESCRIPTION = re.compile(r"tree=([0-9a-f]{40}) checks=([^\s]+)")
 
-# Never skipped, whatever the config says (it can only add patterns).
+# Never skipped, whatever the config says (it can only add patterns). The reason is the build cache, not
+# the result (an identical tree would pass again): caches made in a pull request are not visible to the
+# default branch, so it has to run when dependencies or the toolchain change, or later pull requests
+# start cold. A manifest without such a change (e.g. Cargo.toml) is therefore not listed.
 PROTECTED_DIRS = (".github/", ".gitea/")
 PROTECTED_NAMES = frozenset((
     "action.yml", "action.yaml",
@@ -103,18 +108,18 @@ def is_protected(name: str, patterns: List[str]) -> bool:
 
 def read_proof(
     api: Any, repo: str, event_name: str, event: Dict[str, Any], sha: str, config_path: str,
-    sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+    server: str, workflow_ref: str, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
 ) -> Tuple[List[str], str]:
     """(jobs that may be skipped, reason). An empty list means a full run."""
     try:
-        return _read(api, repo, event_name, event, sha, config_path, sleep, clock)
+        return _read(api, repo, event_name, event, sha, config_path, server, workflow_ref, sleep, clock)
     except Doubt as doubt:
         return [], str(doubt)
     except Exception as error:  # API error or an unexpected reply
         return [], f"cannot verify: {type(error).__name__}: {error}"
 
 
-def _read(api, repo, event_name, event, sha, config_path, sleep, clock) -> Tuple[List[str], str]:
+def _read(api, repo, event_name, event, sha, config_path, server, workflow_ref, sleep, clock) -> Tuple[List[str], str]:
     branch = event["repository"]["default_branch"]
     if event_name != "push" or event["ref"] != f"refs/heads/{branch}" or event.get("forced"):
         raise Doubt("not a plain push to the default branch")
@@ -132,30 +137,35 @@ def _read(api, repo, event_name, event, sha, config_path, sleep, clock) -> Tuple
             if name and is_protected(name, config["protected"]):
                 raise Doubt(f"`{name}` changed: never skipped")
 
-    pulls = [
-        p for p in api.get(f"repos/{repo}/commits/{sha}/pulls")
-        if p["merge_commit_sha"] == sha and p["merged_at"] and p["base"]["ref"] == branch
-    ]
-    if len(pulls) != 1:
-        raise Doubt("no single merged pull request for this commit")
-    head = pulls[0]["head"]
-    if (head["repo"] or {}).get("full_name") != repo:
-        raise Doubt("the pull request comes from a fork")
+    if not workflow_ref.startswith(f"{repo}/"):
+        raise Doubt("cannot tell which workflow is reading")
+    workflow = workflow_ref[len(repo) + 1:].split("@")[0]
 
+    # Right after a merge the pull request may not be listed yet, the status may be late and the run
+    # behind it may still be finishing: those three wait; anything wrong ends the wait at once.
     deadline = clock() + config["wait_seconds"]
+    head = None
     while True:
-        statuses = api.get(f"repos/{repo}/commits/{head['sha']}/statuses?per_page=100")
-        status = next((s for s in statuses if s["context"] == CONTEXT), None)  # newest first
+        if head is None:
+            head = _merged_head(api, repo, sha, branch)
+        status = None
+        if head is None:
+            missing = "no merged pull request for this commit"
+        else:
+            statuses = api.get(f"repos/{repo}/commits/{head}/statuses?per_page=100")
+            status = next((s for s in statuses if s["context"] == CONTEXT), None)  # newest first
+            missing = f"no `{CONTEXT}` status on the pull request head"
+        if status:
+            run = _proof_run(api, repo, server, status, config["authors"], head, workflow)
+            if run["status"] == "completed":
+                break
+            missing = "the run behind the status has not finished"
         left = deadline - clock()
-        if status or left <= 0:
-            break
+        if left <= 0:
+            raise Doubt(missing)
         sleep(min(POLL_SECONDS, left))
-    if not status:
-        raise Doubt(f"no `{CONTEXT}` status on the pull request head")
-    if status["state"] != "success":
-        raise Doubt(f"the newest `{CONTEXT}` status is not a success")
-    if (status["creator"] or {}).get("login") not in config["authors"]:
-        raise Doubt(f"the `{CONTEXT}` status was written by an author that is not allowed")
+    if run["conclusion"] != "success":
+        raise Doubt("the run behind the status did not succeed")
     match = DESCRIPTION.fullmatch(status["description"] or "")
     if not match:
         raise Doubt(f"unreadable `{CONTEXT}` description")
@@ -164,6 +174,37 @@ def _read(api, repo, event_name, event, sha, config_path, sleep, clock) -> Tuple
     passed = match.group(2).split(",")
     skip = [c for c in config["checks"] if c in passed]
     return skip, f"the pushed tree passed these jobs in the pull request: {', '.join(skip) or '(none configured)'}"
+
+
+def _merged_head(api, repo, sha, branch):
+    """Head of the one pull request merged as `sha`; None when none is listed (yet)."""
+    pulls = [
+        p for p in api.get(f"repos/{repo}/commits/{sha}/pulls")
+        if p["merge_commit_sha"] == sha and p["merged_at"] and p["base"]["ref"] == branch
+    ]
+    if not pulls:
+        return None
+    if len(pulls) > 1:
+        raise Doubt("more than one merged pull request for this commit")
+    head = pulls[0]["head"]
+    if (head["repo"] or {}).get("full_name") != repo:
+        raise Doubt("the pull request comes from a fork")
+    return head["sha"]
+
+
+def _proof_run(api, repo, server, status, authors, head, workflow):
+    """The workflow run a status links to, when both are what this workflow would have written."""
+    if status["state"] != "success":
+        raise Doubt(f"the newest `{CONTEXT}` status is not a success")
+    if (status["creator"] or {}).get("login") not in authors:
+        raise Doubt(f"the `{CONTEXT}` status was written by an author that is not allowed")
+    link = re.fullmatch(re.escape(f"{server}/{repo}/actions/runs/") + r"(\d+)", status["target_url"] or "")
+    if not link:
+        raise Doubt("the status does not link to a run of this repository")
+    run = api.get(f"repos/{repo}/actions/runs/{link.group(1)}")
+    if run["event"] != "pull_request" or run["head_sha"] != head or run["path"].split("@")[0] != workflow:
+        raise Doubt("the run behind the status is not a pull_request run of this workflow on the head")
+    return run
 
 
 def write_proof(
@@ -208,7 +249,8 @@ def main() -> int:
         api = Api(env.get("GITHUB_API_URL") or "https://api.github.com", env["GH_TOKEN"])
         common = (api, env["REPO"], env["EVENT_NAME"], event, env["GITHUB_SHA"], env["CONFIG"])
         if env["MODE"] == "read":
-            skip, reason = read_proof(*common)
+            skip, reason = read_proof(
+                *common, server=env["GITHUB_SERVER_URL"], workflow_ref=env["GITHUB_WORKFLOW_REF"])
             print(f"{'skip' if skip else 'full run'}: {reason}")
         elif env["MODE"] == "write":
             print(write_proof(*common, json.loads(env["NEEDS"]), env["RUN_URL"]))

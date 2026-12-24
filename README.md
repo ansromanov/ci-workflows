@@ -42,7 +42,8 @@ listed for the event. `allow-skipped` applies to every event except a pull reque
 The last job of a pull request run writes the commit status `ci/tree` on the head commit:
 `tree=<tree of the tested merge commit> checks=<jobs that succeeded>`. After the squash merge the push
 to the default branch reads it and may skip those jobs, but only when the pushed tree is exactly the
-tested one and the status author is allowed.
+tested one, the status author is allowed and the run the status links to is a successful
+`pull_request` run of the same workflow file on that head (so one workflow must handle both events).
 
 `.github/ci-proof.json`, read from the base branch (no file, or an invalid one, means a full run):
 
@@ -55,18 +56,24 @@ tested one and the status author is allowed.
 }
 ```
 
-`checks` are job ids. `wait_seconds` (default 15) is how long the reader waits for a late status.
+`checks` are job ids (use short ones: the status description holds about 87 characters of them).
+`wait_seconds` (default 15) is how long the reader waits for the pull request to be listed, a late
+status or an unfinished run.
 
-Always a full run: no status, another tree or author, a failed API call, a pull request from a fork,
+Always a full run: no status, another tree, author or run, a failed API call, a pull request from a fork,
 anything but a one-commit push to the default branch, 300 or more changed files, or a change under
 `.github/` or `.gitea/`, to an `action.yml`, a toolchain file, a lock file, the config itself or a
-`protected` pattern (keep a signoff list under `.github/` or name it there).
+`protected` pattern (keep a signoff list under `.github/` or name it there). These changes run again
+for the cache: pull request caches are not visible to the default branch.
+
+Someone with write access can still deliberately link a genuine run to a false tree; that person can
+already merge a change to the CI itself.
 
 ```yaml
 jobs:
   changes:                       # runs first, on Linux
     runs-on: ubuntu-latest
-    permissions: {contents: read, pull-requests: read, statuses: read}
+    permissions: {actions: read, contents: read, pull-requests: read, statuses: read}
     outputs:
       skip: ${{ steps.proof.outputs.skip }}
       skip-list: ${{ steps.proof.outputs.skip-list }}

@@ -41,8 +41,20 @@ class Step:
         self.value = value
 
 
-def status(tree=TREE, checks="test-linux,test-windows", author=BOT, state="success", context="ci/tree"):
-    return {"context": context, "state": state, "creator": {"login": author},
+SERVER = "https://github.com"
+RUN_URL = f"{SERVER}/{REPO}/actions/runs/7"
+WORKFLOW_REF = f"{REPO}/.github/workflows/ci.yml@refs/heads/main"
+RUN_PATH = f"repos/{REPO}/actions/runs/7"
+
+
+def run(**changes):
+    return dict({"event": "pull_request", "head_sha": HEAD, "path": ".github/workflows/ci.yml",
+                 "status": "completed", "conclusion": "success"}, **changes)
+
+
+def status(tree=TREE, checks="test-linux,test-windows", author=BOT, state="success", context="ci/tree",
+           url=RUN_URL):
+    return {"context": context, "state": state, "creator": {"login": author}, "target_url": url,
             "description": f"tree={tree} checks={checks}"}
 
 
@@ -52,7 +64,7 @@ PULLS_PATH = f"repos/{REPO}/commits/{SHA}/pulls"
 STATUS_PATH = f"repos/{REPO}/commits/{HEAD}/statuses?per_page=100"
 
 
-def routes(files=("src/main.rs",), statuses=None, config=None, head_repo=REPO, parents=(PARENT,), pulls=None, tree=TREE):
+def routes(files=("src/main.rs",), statuses=None, config=None, head_repo=REPO, parents=(PARENT,), pulls=None, tree=TREE, proof_run=None):
     pull = {"merge_commit_sha": SHA, "merged_at": "2026-01-01T00:00:00Z", "base": {"ref": "main"},
             "head": {"sha": HEAD, "repo": {"full_name": head_repo} if head_repo else None}}
     return {
@@ -61,6 +73,7 @@ def routes(files=("src/main.rs",), statuses=None, config=None, head_repo=REPO, p
         CONFIG_PATH: json.dumps(CONFIG if config is None else config),
         PULLS_PATH: [pull] if pulls is None else pulls,
         STATUS_PATH: [status()] if statuses is None else statuses,
+        RUN_PATH: run() if proof_run is None else proof_run,
     }
 
 
@@ -72,7 +85,9 @@ def push(**extra):
 
 
 def read(api, event=None, event_name="push", **kw):
-    return ci_tree.read_proof(api, REPO, event_name, event or push(), SHA, ".github/ci-proof.json", **kw)[0]
+    kw.setdefault("workflow_ref", WORKFLOW_REF)
+    return ci_tree.read_proof(api, REPO, event_name, event or push(), SHA, ".github/ci-proof.json",
+                              server=SERVER, **kw)[0]
 
 
 class ReadTest(unittest.TestCase):
@@ -102,7 +117,7 @@ class ReadTest(unittest.TestCase):
         self.assertFull(FakeApi(routes(statuses=[bad])))
 
     def test_api_error_anywhere(self):
-        for path in (COMMIT_PATH, CONFIG_PATH, PULLS_PATH, STATUS_PATH):
+        for path in (COMMIT_PATH, CONFIG_PATH, PULLS_PATH, STATUS_PATH, RUN_PATH):
             with self.subTest(path=path):
                 broken = routes()
                 broken[path] = OSError("HTTP 500")
@@ -162,6 +177,54 @@ class ReadTest(unittest.TestCase):
         self.assertEqual(read(never, sleep=sleep, clock=lambda: now[0]), [])
         self.assertEqual(now[0], 15)
 
+    def clocked(self, **kw):
+        now = [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        api = FakeApi(routes(config=dict(CONFIG, wait_seconds=15), **kw))
+        return read(api, sleep=sleep, clock=lambda: now[0]), now[0]
+
+    def test_run_behind_the_status_must_match(self):
+        for name, changes in {
+            "another workflow": {"path": ".github/workflows/other.yml"},
+            "another head": {"head_sha": OTHER},
+            "another event": {"event": "push"},
+            "cancelled": {"conclusion": "cancelled"},
+            "failed": {"conclusion": "failure"},
+        }.items():
+            with self.subTest(name):
+                self.assertFull(FakeApi(routes(proof_run=run(**changes))))
+
+    def test_path_with_a_ref_suffix(self):
+        api = FakeApi(routes(proof_run=run(path=".github/workflows/ci.yml@main")))
+        self.assertEqual(read(api), ["test-linux", "test-windows"])
+
+    def test_unknown_reading_workflow(self):
+        self.assertFull(FakeApi(routes()), workflow_ref="stranger/repo/.github/workflows/ci.yml@x")
+        self.assertFull(FakeApi(routes()), workflow_ref="")
+
+    def test_foreign_target_url(self):
+        for url in (None, "", f"{SERVER}/stranger/repo/actions/runs/7", f"https://evil.invalid/{REPO}/actions/runs/7",
+                    f"{RUN_URL}/../8", f"{SERVER}/{REPO}/actions/runs/x"):
+            with self.subTest(url=url):
+                self.assertFull(FakeApi(routes(statuses=[status(url=url)])))
+
+    def test_run_that_completes_during_the_wait(self):
+        running = run(status="in_progress", conclusion=None)
+        skip, waited = self.clocked(proof_run=[Step(running), Step(run())])
+        self.assertEqual(skip, ["test-linux", "test-windows"])
+        self.assertGreater(waited, 0)
+        self.assertEqual(self.clocked(proof_run=running), ([], 15))
+
+    def test_pull_request_listed_late(self):
+        pull = routes()[PULLS_PATH][0]
+        skip, waited = self.clocked(pulls=[Step([]), Step([pull])])
+        self.assertEqual(skip, ["test-linux", "test-windows"])
+        self.assertGreater(waited, 0)
+        self.assertEqual(self.clocked(pulls=[]), ([], 15))
+
 
 def pr_event(head_repo=REPO):
     return {"pull_request": {"head": {"sha": HEAD, "repo": {"full_name": head_repo}}, "base": {"sha": PARENT}}}
@@ -177,7 +240,7 @@ NEEDS = {"test-linux": {"result": "success"}, "test-windows": {"result": "succes
 
 def write(api, needs=NEEDS, event=None, event_name="pull_request"):
     return ci_tree.write_proof(api, REPO, event_name, event or pr_event(), MERGE, ".github/ci-proof.json", needs,
-                               "https://example.invalid/run")
+                               RUN_URL)
 
 
 class WriteTest(unittest.TestCase):
@@ -185,7 +248,7 @@ class WriteTest(unittest.TestCase):
         api = FakeApi(write_routes())
         write(api)
         self.assertEqual(api.posts, [(f"repos/{REPO}/statuses/{HEAD}", {
-            "state": "success", "context": "ci/tree", "target_url": "https://example.invalid/run",
+            "state": "success", "context": "ci/tree", "target_url": RUN_URL,
             "description": f"tree={TREE} checks=test-linux,test-windows"})])
 
     def test_written_status_is_accepted_by_the_reader(self):
