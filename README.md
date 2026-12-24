@@ -66,6 +66,25 @@ anything but a one-commit push to the default branch, 300 or more changed files,
 `protected` pattern (keep a signoff list under `.github/` or name it there). These changes run again
 for the cache: pull request caches are not visible to the default branch.
 
+`only_when` records a job only when its outputs have these values, for a job that tests less in some
+pull requests: `"only_when": {"test-linux": {"ui": "run"}}` (the job must declare the output).
+
+### Local signoff
+
+`read` on a `pull_request` run skips the checks listed under `signoff` that have a successful commit
+status `signoff/<check>` (the context of [gh-signoff](https://github.com/basecamp/gh-signoff)) on the
+head commit, written by an allowed author:
+
+```json
+"signoff": {"authors": ["some-login"], "checks": {"test-linux": ["make test"]}}
+```
+
+The commands are for the tool that runs them locally; the reader uses only the job ids. It is a full
+run when the pull request is behind its base (the tree CI checked out differs from the signed one),
+comes from a fork, changes a protected file, or on any API error. A signoff is never read on the
+default branch and a job it skipped is not recorded in `ci/tree`, so the push runs it again. To use it,
+run the `read` step on pull requests too (the job needs `pull-requests: read` and `statuses: read`).
+
 Someone with write access can still deliberately link a genuine run to a false tree; that person can
 already merge a change to the CI itself.
 
